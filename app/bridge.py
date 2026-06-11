@@ -10,7 +10,12 @@ from typing import Any, Optional, Union
 
 from fastapi import WebSocket
 
-from app.audio import PcmFrameChunker, openai_to_vonage_pcm, vonage_to_openai_pcm
+from app.audio import (
+    OPENAI_SAMPLE_RATE,
+    VONAGE_SAMPLE_RATE,
+    PcmFrameChunker,
+    StreamingResampler,
+)
 from app.observability import BaseVoiceTrace, create_voice_trace
 from app.openai_realtime import RealtimeSocket, initialize_realtime_session
 from app.settings import Settings
@@ -32,6 +37,8 @@ class VoiceBridge:
         self.settings = settings
         self.openai_connector = openai_connector
         self.output_chunker = PcmFrameChunker()
+        self.input_resampler = StreamingResampler(VONAGE_SAMPLE_RATE, OPENAI_SAMPLE_RATE)
+        self.output_resampler = StreamingResampler(OPENAI_SAMPLE_RATE, VONAGE_SAMPLE_RATE)
         self.trace = trace or create_voice_trace(settings, call_context)
         self._assistant_audio_active = False
 
@@ -91,7 +98,7 @@ class VoiceBridge:
                 self._log_vonage_control_message(text)
 
     async def _send_audio_to_openai(self, openai_ws: RealtimeSocket, audio: bytes) -> None:
-        pcm24 = vonage_to_openai_pcm(audio)
+        pcm24 = self.input_resampler.process(audio)
         if not pcm24:
             return
         self.trace.record_vonage_audio(input_bytes=len(audio), openai_bytes=len(pcm24))
@@ -144,7 +151,7 @@ class VoiceBridge:
             return
 
         pcm24 = base64.b64decode(delta)
-        pcm16 = openai_to_vonage_pcm(pcm24)
+        pcm16 = self.output_resampler.process(pcm24)
         frame_count = 0
         self._assistant_audio_active = True
         for frame in self.output_chunker.push(pcm16):
@@ -153,6 +160,10 @@ class VoiceBridge:
         self.trace.record_openai_audio(input_bytes=len(pcm24), vonage_bytes=len(pcm16), frames=frame_count)
 
     async def _flush_vonage_audio(self, vonage_ws: WebSocket) -> None:
+        tail = self.output_resampler.flush()
+        if tail:
+            for frame in self.output_chunker.push(tail):
+                await vonage_ws.send_bytes(frame)
         for frame in self.output_chunker.flush(pad=True):
             await vonage_ws.send_bytes(frame)
 
@@ -161,6 +172,7 @@ class VoiceBridge:
         if not self._assistant_audio_active and self.output_chunker.pending_bytes == 0:
             return
         self.output_chunker.clear()
+        self.output_resampler.reset()
         self._assistant_audio_active = False
         self.trace.record_barge_in()
         await vonage_ws.send_text(json.dumps({"action": "clear"}))

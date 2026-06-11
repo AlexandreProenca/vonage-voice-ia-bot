@@ -15,7 +15,7 @@ Audio path:
 
 - Vonage: binary `audio/l16;rate=16000`, PCM16 little-endian.
 - OpenAI Realtime: JSON events with base64 PCM16 at 24 kHz.
-- Resampling: `scipy.signal.resample_poly` with 3:2 from Vonage to OpenAI, and 2:3 from OpenAI to Vonage.
+- Resampling: streaming `soxr` resamplers (16 kHz ↔ 24 kHz) that keep filter state across chunks, one per direction per call; the output resampler is flushed at the end of each response and reset on barge-in.
 - Turn-taking and barge-in: OpenAI Server VAD with `interrupt_response=true`; on `input_audio_buffer.speech_started`, the app sends Vonage `{"action":"clear"}` only when assistant audio is actively queued or playing.
 - Tools: optional OpenAI Realtime MCP tools configured with `MCP_SERVERS`.
 - Observability: optional LangSmith traces for webhooks, voice sessions, Realtime events, MCP events, and aggregate audio counters.

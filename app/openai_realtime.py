@@ -27,7 +27,14 @@ def openai_websocket_connector(settings: Settings) -> AbstractAsyncContextManage
         "Authorization": f"Bearer {settings.openai_api_key}",
         "OpenAI-Safety-Identifier": settings.openai_safety_identifier,
     }
-    return websockets.connect(settings.openai_realtime_url(), additional_headers=headers, max_size=None)
+    # compression=None disables permessage-deflate: compressing base64 PCM in a
+    # realtime path costs CPU and latency on every audio message for no gain.
+    return websockets.connect(
+        settings.openai_realtime_url(),
+        additional_headers=headers,
+        max_size=None,
+        compression=None,
+    )
 
 
 async def initialize_realtime_session(socket: RealtimeSocket, settings: Settings) -> None:

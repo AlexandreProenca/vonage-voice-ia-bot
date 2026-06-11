@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 import numpy as np
-from scipy.signal import resample_poly
+import soxr
 
 VONAGE_SAMPLE_RATE = 16_000
 OPENAI_SAMPLE_RATE = 24_000
@@ -11,33 +11,44 @@ SAMPLE_WIDTH_BYTES = 2
 VONAGE_FRAME_MS = 20
 VONAGE_FRAME_BYTES = int(VONAGE_SAMPLE_RATE * (VONAGE_FRAME_MS / 1000) * SAMPLE_WIDTH_BYTES)
 
-
-def pcm16_bytes_to_float32(data: bytes) -> np.ndarray:
-    even_length = len(data) - (len(data) % SAMPLE_WIDTH_BYTES)
-    if even_length <= 0:
-        return np.array([], dtype=np.float32)
-    return np.frombuffer(data[:even_length], dtype="<i2").astype(np.float32)
+# "LQ" matches the 16-bit precision of the PCM source and keeps the filter
+# delay around 8ms per direction; "HQ" would add ~28ms of latency per leg.
+RESAMPLER_QUALITY = "LQ"
 
 
-def float_to_pcm16_bytes(samples: np.ndarray) -> bytes:
-    clipped = np.clip(np.rint(samples), -32768, 32767)
-    return clipped.astype("<i2").tobytes()
+class StreamingResampler:
+    """PCM16 resampler that carries filter state across chunks.
 
+    Resampling each 20ms frame independently (e.g. one-shot scipy calls)
+    redesigns the filter on every call and produces discontinuities at chunk
+    boundaries, which are audible as clicks. soxr's streaming API keeps the
+    filter state between chunks, so a continuous signal stays continuous.
+    """
 
-def resample_pcm16(data: bytes, *, up: int, down: int) -> bytes:
-    samples = pcm16_bytes_to_float32(data)
-    if samples.size == 0:
-        return b""
-    resampled = resample_poly(samples, up, down)
-    return float_to_pcm16_bytes(resampled)
+    def __init__(self, in_rate: int, out_rate: int, *, quality: str = RESAMPLER_QUALITY) -> None:
+        self.in_rate = in_rate
+        self.out_rate = out_rate
+        self.quality = quality
+        self._stream = self._new_stream()
 
+    def process(self, data: bytes) -> bytes:
+        even_length = len(data) - (len(data) % SAMPLE_WIDTH_BYTES)
+        if even_length <= 0:
+            return b""
+        samples = np.frombuffer(data[:even_length], dtype="<i2")
+        return self._stream.resample_chunk(samples).astype("<i2", copy=False).tobytes()
 
-def vonage_to_openai_pcm(data: bytes) -> bytes:
-    return resample_pcm16(data, up=3, down=2)
+    def flush(self) -> bytes:
+        """Drain the samples buffered in the filter and reset for a new stream."""
+        tail = self._stream.resample_chunk(np.array([], dtype="<i2"), last=True)
+        self._stream = self._new_stream()
+        return tail.astype("<i2", copy=False).tobytes()
 
+    def reset(self) -> None:
+        self._stream = self._new_stream()
 
-def openai_to_vonage_pcm(data: bytes) -> bytes:
-    return resample_pcm16(data, up=2, down=3)
+    def _new_stream(self) -> soxr.ResampleStream:
+        return soxr.ResampleStream(self.in_rate, self.out_rate, 1, dtype="int16", quality=self.quality)
 
 
 class PcmFrameChunker:

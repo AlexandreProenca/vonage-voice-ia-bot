@@ -46,7 +46,9 @@ class FakeOpenAISocket:
 
         if self._event_index == 0:
             self._event_index += 1
-            audio = np.arange(480, dtype="<i2").tobytes()
+            # 80ms of 24kHz audio: enough to produce full Vonage frames even
+            # with the streaming resampler's filter delay.
+            audio = np.arange(1920, dtype="<i2").tobytes()
             return json.dumps(
                 {
                     "type": "response.output_audio.delta",
@@ -66,7 +68,10 @@ class FakeVonageWebSocket:
         self.sent_bytes: list[bytes] = []
         self.sent_text: list[str] = []
         self._messages = asyncio.Queue()
-        self._messages.put_nowait({"type": "websocket.receive", "bytes": b"\x01\x00" * 320})
+        # Several frames so the streaming resampler's filter delay still leaves
+        # audio to append to OpenAI.
+        for _ in range(3):
+            self._messages.put_nowait({"type": "websocket.receive", "bytes": b"\x01\x00" * 320})
 
     async def receive(self) -> dict[str, Any]:
         return await self._messages.get()
@@ -91,9 +96,14 @@ async def test_bridge_sends_session_update_audio_append_output_audio_and_clear()
     assert sent_types[0] == "session.update"
     assert "input_audio_buffer.append" in sent_types
 
-    append_event = next(event for event in openai_socket.sent if event["type"] == "input_audio_buffer.append")
-    assert len(base64.b64decode(append_event["audio"])) == 960
-    assert [len(frame) for frame in vonage_socket.sent_bytes] == [VONAGE_FRAME_BYTES]
+    append_events = [event for event in openai_socket.sent if event["type"] == "input_audio_buffer.append"]
+    appended_bytes = sum(len(base64.b64decode(event["audio"])) for event in append_events)
+    # 3 input frames of 20ms@16kHz resample to at most 3 frames of 20ms@24kHz;
+    # the streaming filter delay keeps part of it buffered.
+    assert 0 < appended_bytes <= 3 * 960
+    assert appended_bytes % 2 == 0
+    assert vonage_socket.sent_bytes
+    assert all(len(frame) == VONAGE_FRAME_BYTES for frame in vonage_socket.sent_bytes)
     assert json.loads(vonage_socket.sent_text[0]) == {"action": "clear"}
 
 
