@@ -16,6 +16,13 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     openai_realtime_base_url: str = "wss://api.openai.com/v1/realtime"
     openai_safety_identifier: str = "vonage-voice-bot"
+    mcp_servers: Optional[str] = None
+    mcp_tool_choice: str = "auto"
+    mcp_auto_approve: bool = False
+    langsmith_tracing: bool = False
+    langsmith_api_key: Optional[str] = None
+    langsmith_project: str = "vonage-voice-bot"
+    langsmith_include_pii: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

@@ -6,6 +6,7 @@ from typing import Any, Protocol
 
 import websockets
 
+from app.mcp_tools import build_mcp_tools
 from app.prompts import PHONE_RECEPTIONIST_PROMPT
 from app.settings import Settings
 
@@ -30,33 +31,40 @@ def openai_websocket_connector(settings: Settings) -> AbstractAsyncContextManage
 
 
 async def initialize_realtime_session(socket: RealtimeSocket, settings: Settings) -> None:
+    session = {
+        "type": "realtime",
+        "instructions": PHONE_RECEPTIONIST_PROMPT,
+        "output_modalities": ["audio"],
+        "audio": {
+            "input": {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "turn_detection": {
+                    "type": "server_vad",
+                    "create_response": True,
+                    "interrupt_response": True,
+                    "silence_duration_ms": 500,
+                    "prefix_padding_ms": 300,
+                    "idle_timeout_ms": 10000,
+                },
+            },
+            "output": {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "voice": settings.openai_voice,
+            },
+        },
+        "reasoning": {"effort": "low"},
+    }
+
+    mcp_tools = build_mcp_tools(settings.mcp_servers)
+    if mcp_tools:
+        session["tools"] = mcp_tools
+        session["tool_choice"] = settings.mcp_tool_choice
+
     await socket.send(
         json.dumps(
             {
                 "type": "session.update",
-                "session": {
-                    "type": "realtime",
-                    "instructions": PHONE_RECEPTIONIST_PROMPT,
-                    "output_modalities": ["audio"],
-                    "audio": {
-                        "input": {
-                            "format": {"type": "audio/pcm", "rate": 24000},
-                            "turn_detection": {
-                                "type": "server_vad",
-                                "create_response": True,
-                                "interrupt_response": True,
-                                "silence_duration_ms": 500,
-                                "prefix_padding_ms": 300,
-                                "idle_timeout_ms": 10000,
-                            },
-                        },
-                        "output": {
-                            "format": {"type": "audio/pcm", "rate": 24000},
-                            "voice": settings.openai_voice,
-                        },
-                    },
-                    "reasoning": {"effort": "low"},
-                },
+                "session": session,
             }
         )
     )

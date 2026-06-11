@@ -60,6 +60,48 @@ def test_singular_answer_webhook_alias_matches_vonage_configuration() -> None:
     assert endpoint["headers"]["correlation_id"] == "call-123"
 
 
+def test_singular_answer_webhook_accepts_post_json_from_vonage() -> None:
+    settings = Settings(
+        openai_api_key="test",
+        public_base_url="http://72.61.37.169:9999",
+        vonage_number="17607090100",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+
+    response = client.post(
+        "/webhook/answer",
+        json={
+            "uuid": "post-call-123",
+            "from": "5548996383097",
+            "to": "17607090100",
+            "conversation_uuid": "CON-test",
+        },
+    )
+
+    assert response.status_code == 200
+    endpoint = response.json()[0]["endpoint"][0]
+    assert endpoint["uri"] == "ws://72.61.37.169:9999/voice"
+    assert endpoint["content-type"] == "audio/l16;rate=16000"
+    assert endpoint["headers"]["correlation_id"] == "post-call-123"
+    assert endpoint["headers"]["caller"] == "5548996383097"
+
+
+def test_plural_answer_webhook_accepts_post_form_from_vonage() -> None:
+    app = create_app(Settings(openai_api_key="test"))
+    client = TestClient(app)
+
+    response = client.post(
+        "/webhooks/answer",
+        data={"uuid": "form-call-123", "from": "5548996383097", "to": "17607090100"},
+    )
+
+    assert response.status_code == 200
+    endpoint = response.json()[0]["endpoint"][0]
+    assert endpoint["headers"]["correlation_id"] == "form-call-123"
+    assert endpoint["headers"]["caller"] == "5548996383097"
+
+
 def test_singular_event_webhook_alias_accepts_vonage_events() -> None:
     app = create_app(Settings(openai_api_key="test"))
     client = TestClient(app)

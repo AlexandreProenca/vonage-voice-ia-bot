@@ -64,3 +64,7 @@ class PcmFrameChunker:
 
     def clear(self) -> None:
         self._buffer.clear()
+
+    @property
+    def pending_bytes(self) -> int:
+        return len(self._buffer)

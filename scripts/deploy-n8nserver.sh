@@ -3,6 +3,8 @@ set -Eeuo pipefail
 
 REMOTE_HOST="${REMOTE_HOST:-root@n8n.ee.dev.br}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/vonage-voice-bot}"
+REMOTE_RUNTIME_DIR="${REMOTE_RUNTIME_DIR:-/docker/n8n}"
+REMOTE_RUNTIME_SERVICE="${REMOTE_RUNTIME_SERVICE:-vonage-voice-bot}"
 PROJECT_NAME="${PROJECT_NAME:-vonage-voice-bot}"
 IMAGE_NAME="${IMAGE_NAME:-vonage-voice-bot:latest}"
 REMOTE_DOCKER="${REMOTE_DOCKER:-docker}"
@@ -28,6 +30,7 @@ Options:
 
 Environment overrides:
   REMOTE_HOST, REMOTE_DIR, PROJECT_NAME, IMAGE_NAME, REMOTE_DOCKER, COPY_ENV, RUN_TESTS
+  REMOTE_RUNTIME_DIR, REMOTE_RUNTIME_SERVICE
 EOF
 }
 
@@ -108,15 +111,22 @@ ssh "${REMOTE_HOST}" \
    IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' config >/dev/null && \
    IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' build"
 
-# if [[ "${RUN_TESTS}" == "1" ]]; then
-#   ssh "${REMOTE_HOST}" \
-#     "cd '${REMOTE_DIR}' && \
-#      IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' run --rm --no-deps voice-bot pytest -q"
-# fi
+if [[ "${RUN_TESTS}" == "1" ]]; then
+  ssh "${REMOTE_HOST}" \
+    "cd '${REMOTE_DIR}' && \
+     IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' run --rm --no-deps voice-bot pytest -q"
+fi
 
-# ssh "${REMOTE_HOST}" \
-#   "cd '${REMOTE_DIR}' && \
-#    IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' up -d --remove-orphans && \
-#    IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' ps"
+ssh "${REMOTE_HOST}" \
+  "if [ -f '${REMOTE_RUNTIME_DIR}/docker-compose.yml' ] && \
+      grep -qE '^[[:space:]]+${REMOTE_RUNTIME_SERVICE}:' '${REMOTE_RUNTIME_DIR}/docker-compose.yml'; then \
+     cd '${REMOTE_RUNTIME_DIR}' && \
+     IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose up -d --no-deps --force-recreate '${REMOTE_RUNTIME_SERVICE}' && \
+     IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose ps '${REMOTE_RUNTIME_SERVICE}'; \
+   else \
+     cd '${REMOTE_DIR}' && \
+     IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' up -d --remove-orphans && \
+     IMAGE_NAME='${IMAGE_NAME}' '${REMOTE_DOCKER}' compose -p '${PROJECT_NAME}' ps; \
+   fi"
 
 echo "Deploy finished."

@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import logging
 import secrets
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, WebSocket, status
 from fastapi.responses import JSONResponse
 
 from app.bridge import OpenAIConnector, VoiceBridge
+from app.observability import build_call_context, safe_call_context, trace_webhook
 from app.openai_realtime import openai_websocket_connector
 from app.settings import Settings
 
@@ -34,10 +36,13 @@ def create_app(
 
     @app.get("/webhooks/answer")
     @app.get("/webhook/answer")
+    @app.post("/webhooks/answer")
+    @app.post("/webhook/answer")
     async def answer(request: Request) -> JSONResponse:
-        call_uuid = request.query_params.get("uuid") or str(uuid4())
-        caller = request.query_params.get("from", "")
-        called = request.query_params.get("to", settings.vonage_number)
+        params = await _vonage_request_params(request)
+        call_uuid = _param(params, "uuid") or str(uuid4())
+        caller = _param(params, "from", "")
+        called = _param(params, "to", settings.vonage_number)
 
         endpoint: dict[str, object] = {
             "type": "websocket",
@@ -64,6 +69,22 @@ def create_app(
                 "endpoint": [endpoint],
             }
         ]
+        await trace_webhook(
+            settings,
+            name="vonage.answer_webhook",
+            inputs={
+                "call": safe_call_context(
+                    {"correlation_id": call_uuid, "caller": caller, "called": called},
+                    include_pii=settings.langsmith_include_pii,
+                )
+            },
+            outputs={
+                "websocket_uri": endpoint["uri"],
+                "content_type": endpoint["content-type"],
+                "authorization_present": "authorization" in endpoint,
+            },
+            metadata={"route": str(request.url.path)},
+        )
         return JSONResponse(ncco)
 
     @app.post("/webhooks/event")
@@ -73,6 +94,13 @@ def create_app(
         logger.info("Vonage call event: %s", payload)
 
         if payload.get("status") in FAILURE_STATUSES:
+            await trace_webhook(
+                settings,
+                name="vonage.event_webhook",
+                inputs={"status": payload.get("status"), "uuid": payload.get("uuid")},
+                outputs={"fallback_talk": True},
+                metadata={"route": str(request.url.path)},
+            )
             return JSONResponse(
                 [
                     {
@@ -86,6 +114,13 @@ def create_app(
                 ]
             )
 
+        await trace_webhook(
+            settings,
+            name="vonage.event_webhook",
+            inputs={"status": payload.get("status"), "uuid": payload.get("uuid")},
+            outputs={"ok": True},
+            metadata={"route": str(request.url.path)},
+        )
         return JSONResponse({"ok": True})
 
     @app.websocket("/voice")
@@ -101,7 +136,11 @@ def create_app(
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
             return
 
-        bridge = VoiceBridge(settings, app.state.openai_connector)
+        bridge = VoiceBridge(
+            settings,
+            app.state.openai_connector,
+            call_context=build_call_context(websocket, settings),
+        )
         try:
             await bridge.run(websocket)
         except Exception:
@@ -109,6 +148,32 @@ def create_app(
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
 
     return app
+
+
+async def _vonage_request_params(request: Request) -> dict[str, Any]:
+    params: dict[str, Any] = dict(request.query_params)
+    if request.method != "POST":
+        return params
+
+    content_type = request.headers.get("content-type", "")
+    try:
+        if "application/json" in content_type:
+            payload = await request.json()
+            if isinstance(payload, dict):
+                params.update(payload)
+        elif "application/x-www-form-urlencoded" in content_type:
+            body = (await request.body()).decode("utf-8")
+            params.update({key: values[-1] for key, values in parse_qs(body).items() if values})
+    except Exception:
+        logger.exception("Failed to parse Vonage answer webhook body")
+    return params
+
+
+def _param(params: dict[str, Any], key: str, default: str = "") -> str:
+    value = params.get(key, default)
+    if value is None:
+        return default
+    return str(value)
 
 
 def _is_authorized(websocket: WebSocket, settings: Settings) -> bool:

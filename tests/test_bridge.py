@@ -97,6 +97,18 @@ async def test_bridge_sends_session_update_audio_append_output_audio_and_clear()
     assert json.loads(vonage_socket.sent_text[0]) == {"action": "clear"}
 
 
+@pytest.mark.asyncio
+async def test_bridge_does_not_clear_vonage_when_no_assistant_audio_is_active() -> None:
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    vonage_socket = FakeVonageWebSocket()
+    bridge = VoiceBridge(settings, lambda _: FakeOpenAIContext(openai_socket))
+
+    await bridge._clear_vonage_audio(vonage_socket)  # noqa: SLF001
+
+    assert vonage_socket.sent_text == []
+
+
 def test_voice_rejects_invalid_token() -> None:
     settings = Settings(openai_api_key="test", vonage_ws_auth_token="shared-secret")
     app = create_app(settings)
@@ -107,3 +119,49 @@ def test_voice_rejects_invalid_token() -> None:
             websocket.receive_text()
 
     assert exc_info.value.code == 1008
+
+
+@pytest.mark.asyncio
+async def test_bridge_rejects_mcp_approval_by_default() -> None:
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    bridge = VoiceBridge(settings, lambda _: FakeOpenAIContext(openai_socket))
+
+    await bridge._handle_conversation_item_done(  # noqa: SLF001
+        openai_socket,
+        {
+            "item": {
+                "id": "approval-1",
+                "type": "mcp_approval_request",
+                "name": "delete_record",
+                "arguments": "{}",
+            }
+        },
+    )
+
+    approval = openai_socket.sent[0]
+    assert approval["type"] == "conversation.item.create"
+    assert approval["item"]["type"] == "mcp_approval_response"
+    assert approval["item"]["approval_request_id"] == "approval-1"
+    assert approval["item"]["approve"] is False
+
+
+@pytest.mark.asyncio
+async def test_bridge_auto_approves_mcp_approval_when_enabled() -> None:
+    settings = Settings(openai_api_key="test", mcp_auto_approve=True)
+    openai_socket = FakeOpenAISocket()
+    bridge = VoiceBridge(settings, lambda _: FakeOpenAIContext(openai_socket))
+
+    await bridge._handle_conversation_item_done(  # noqa: SLF001
+        openai_socket,
+        {
+            "item": {
+                "id": "approval-2",
+                "type": "mcp_approval_request",
+                "name": "read_record",
+                "arguments": "{}",
+            }
+        },
+    )
+
+    assert openai_socket.sent[0]["item"]["approve"] is True
