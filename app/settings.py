@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:8000"
     vonage_number: str = "17607090100"
     vonage_ws_auth_token: Optional[str] = None
+    vonage_application_id: Optional[str] = None
+    vonage_private_key: Optional[str] = None
+    emergency_transfer_number: Optional[str] = None
     log_level: str = "INFO"
     log_format: str = "text"
     otel_enabled: bool = False
@@ -41,6 +44,14 @@ class Settings(BaseSettings):
 
     def openai_realtime_url(self) -> str:
         return f"{self.openai_realtime_base_url}?model={self.openai_realtime_model}"
+
+    @property
+    def emergency_transfer_enabled(self) -> bool:
+        return bool(
+            self.vonage_application_id
+            and self.vonage_private_key
+            and self.emergency_transfer_number
+        )
 
 
 def _join_url(base_url: str, path: str) -> str:

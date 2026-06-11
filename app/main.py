@@ -14,6 +14,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app import metrics
 from app.bridge import OpenAIConnector, VoiceBridge
+from app.call_control import CallTransferService
 from app.logging_setup import bind_call_id, configure_logging
 from app.mcp_tools import build_mcp_tools
 from app.observability import build_call_context, safe_call_context, trace_webhook
@@ -41,6 +42,13 @@ def create_app(
         logger.warning(
             "VONAGE_WS_AUTH_TOKEN is not set; /voice accepts unauthenticated "
             "connections and each one opens a paid OpenAI Realtime session"
+        )
+
+    transfer_service = CallTransferService(settings)
+    if not transfer_service.enabled:
+        logger.warning(
+            "Emergency call transfer is disabled; set VONAGE_APPLICATION_ID, "
+            "VONAGE_PRIVATE_KEY and EMERGENCY_TRANSFER_NUMBER to enable it"
         )
 
     app = FastAPI(title="Vonage Voice Bot", version="0.1.0")
@@ -184,6 +192,7 @@ def create_app(
             settings,
             app.state.openai_connector,
             call_context=call_context,
+            transfer_service=transfer_service,
         )
         app.state.active_calls += 1
         metrics.ACTIVE_CALLS.inc()

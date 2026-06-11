@@ -51,3 +51,9 @@ MCP_CALLS_TOTAL = Counter(
     "MCP tool call outcomes",
     ["status"],
 )
+
+CALL_TRANSFERS_TOTAL = Counter(
+    "voice_call_transfers_total",
+    "Emergency transfers to a human operator by outcome",
+    ["status"],
+)

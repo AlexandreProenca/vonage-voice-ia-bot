@@ -19,8 +19,9 @@ from app.audio import (
     PcmFrameChunker,
     StreamingResampler,
 )
+from app.call_control import CallTransferService
 from app.observability import BaseVoiceTrace, create_voice_trace
-from app.openai_realtime import RealtimeSocket, initialize_realtime_session
+from app.openai_realtime import TRANSFER_TOOL_NAME, RealtimeSocket, initialize_realtime_session
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -44,9 +45,12 @@ class VoiceBridge:
         *,
         call_context: Optional[dict[str, Any]] = None,
         trace: Optional[BaseVoiceTrace] = None,
+        transfer_service: Optional[CallTransferService] = None,
     ) -> None:
         self.settings = settings
         self.openai_connector = openai_connector
+        self.call_context = call_context or {}
+        self.transfer_service = transfer_service
         self.output_chunker = PcmFrameChunker()
         self.input_resampler = StreamingResampler(VONAGE_SAMPLE_RATE, OPENAI_SAMPLE_RATE)
         self.output_resampler = StreamingResampler(OPENAI_SAMPLE_RATE, VONAGE_SAMPLE_RATE)
@@ -199,6 +203,8 @@ class VoiceBridge:
                 self._log_openai_lifecycle_event(event)
             elif event_type == "conversation.item.done":
                 await self._handle_conversation_item_done(openai_ws, event)
+            elif event_type == "response.output_item.done":
+                await self._maybe_handle_function_call(openai_ws, event)
             elif event_type and event_type.startswith("mcp_list_tools."):
                 await self._log_mcp_list_tools_event(event)
             elif event_type and event_type.startswith("response.mcp_call"):
@@ -247,6 +253,100 @@ class VoiceBridge:
         metrics.BARGE_INS_TOTAL.inc()
         self.trace.record_barge_in()
         await vonage_ws.send_text(json.dumps({"action": "clear"}))
+
+    async def _maybe_handle_function_call(self, openai_ws: RealtimeSocket, event: dict[str, Any]) -> None:
+        item = event.get("item") or {}
+        if item.get("type") != "function_call":
+            return
+
+        name = item.get("name")
+        call_id = item.get("call_id")
+        if name != TRANSFER_TOOL_NAME:
+            logger.warning("Unknown function call from model: %s", name)
+            await self._send_function_output(
+                openai_ws, call_id, {"status": "failed", "error": f"unknown tool: {name}"}, respond=True
+            )
+            return
+
+        await self._handle_transfer_request(openai_ws, call_id, item.get("arguments"))
+
+    async def _handle_transfer_request(
+        self, openai_ws: RealtimeSocket, call_id: Optional[str], raw_arguments: Optional[str]
+    ) -> None:
+        reason = ""
+        if raw_arguments:
+            try:
+                reason = json.loads(raw_arguments).get("reason", "")
+            except (json.JSONDecodeError, AttributeError):
+                reason = raw_arguments
+
+        vonage_uuid = self.call_context.get("correlation_id")
+        if not self.transfer_service or not self.transfer_service.enabled or not vonage_uuid:
+            logger.error(
+                "Transfer requested but unavailable (service_enabled=%s, vonage_uuid=%s)",
+                bool(self.transfer_service and self.transfer_service.enabled),
+                vonage_uuid,
+            )
+            metrics.CALL_TRANSFERS_TOTAL.labels(status="unavailable").inc()
+            await self._send_function_output(
+                openai_ws,
+                call_id,
+                {"status": "failed", "error": "transfer is not available; apologize and offer the main phone number"},
+                respond=True,
+            )
+            return
+
+        try:
+            await self.transfer_service.transfer_to_human(vonage_uuid)
+        except Exception as exc:
+            logger.exception("Call transfer to human operator failed")
+            metrics.CALL_TRANSFERS_TOTAL.labels(status="failed").inc()
+            await self.trace.record_span(
+                "vonage.transfer_call",
+                run_type="tool",
+                inputs={"reason": reason},
+                outputs={"status": "failed"},
+                error=str(exc) or exc.__class__.__name__,
+            )
+            await self._send_function_output(
+                openai_ws,
+                call_id,
+                {"status": "failed", "error": "transfer failed; apologize and offer the main phone number"},
+                respond=True,
+            )
+            return
+
+        logger.info("Call %s transferred to human operator (reason: %s)", vonage_uuid, reason)
+        metrics.CALL_TRANSFERS_TOTAL.labels(status="completed").inc()
+        await self.trace.record_span(
+            "vonage.transfer_call",
+            run_type="tool",
+            inputs={"reason": reason},
+            outputs={"status": "completed"},
+        )
+        # Vonage is about to tear down this WebSocket leg; close out the
+        # function call but do not request another spoken response.
+        await self._send_function_output(openai_ws, call_id, {"status": "transferring"}, respond=False)
+
+    async def _send_function_output(
+        self, openai_ws: RealtimeSocket, call_id: Optional[str], payload: dict[str, Any], *, respond: bool
+    ) -> None:
+        if not call_id:
+            return
+        await openai_ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(payload),
+                    },
+                }
+            )
+        )
+        if respond:
+            await openai_ws.send(json.dumps({"type": "response.create"}))
 
     async def _handle_conversation_item_done(self, openai_ws: RealtimeSocket, event: dict[str, Any]) -> None:
         item = event.get("item") or {}

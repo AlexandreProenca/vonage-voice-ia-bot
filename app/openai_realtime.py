@@ -2,13 +2,41 @@ from __future__ import annotations
 
 import json
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 
 import websockets
 
 from app.mcp_tools import build_mcp_tools
 from app.prompts import PHONE_RECEPTIONIST_PROMPT
 from app.settings import Settings
+
+TRANSFER_TOOL_NAME = "transfer_to_human"
+
+
+def build_transfer_tool(settings: Settings) -> Optional[dict[str, Any]]:
+    if not settings.emergency_transfer_enabled:
+        return None
+    return {
+        "type": "function",
+        "name": TRANSFER_TOOL_NAME,
+        "description": (
+            "Transfer this phone call to a human operator immediately. Call this "
+            "as soon as the caller is, or appears to be, in an emergency or "
+            "dangerous situation (accident with injuries, medical issue, threat, "
+            "unsafe location), or when they explicitly ask for a human. Do not "
+            "ask for permission first."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Short reason for the transfer.",
+                }
+            },
+            "required": ["reason"],
+        },
+    }
 
 
 class RealtimeSocket(Protocol):
@@ -63,9 +91,12 @@ async def initialize_realtime_session(socket: RealtimeSocket, settings: Settings
         "reasoning": {"effort": "low"},
     }
 
-    mcp_tools = build_mcp_tools(settings.mcp_servers)
-    if mcp_tools:
-        session["tools"] = mcp_tools
+    tools = build_mcp_tools(settings.mcp_servers)
+    transfer_tool = build_transfer_tool(settings)
+    if transfer_tool:
+        tools = [*tools, transfer_tool]
+    if tools:
+        session["tools"] = tools
         session["tool_choice"] = settings.mcp_tool_choice
 
     await socket.send(

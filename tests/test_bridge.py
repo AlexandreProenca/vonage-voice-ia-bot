@@ -280,3 +280,105 @@ async def test_bridge_auto_approves_mcp_approval_when_enabled() -> None:
     )
 
     assert openai_socket.sent[0]["item"]["approve"] is True
+
+
+class FakeTransferService:
+    def __init__(self, *, enabled: bool = True, fail: bool = False) -> None:
+        self.enabled = enabled
+        self.fail = fail
+        self.transferred: list[str] = []
+
+    async def transfer_to_human(self, call_uuid: str) -> None:
+        if self.fail:
+            raise RuntimeError("vonage api unavailable")
+        self.transferred.append(call_uuid)
+
+
+def make_transfer_event(name: str = "transfer_to_human") -> dict[str, Any]:
+    return {
+        "type": "response.output_item.done",
+        "item": {
+            "id": "item-1",
+            "type": "function_call",
+            "name": name,
+            "call_id": "call-1",
+            "arguments": '{"reason": "accident with injuries"}',
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_bridge_transfers_call_on_function_call() -> None:
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    service = FakeTransferService()
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),
+        call_context={"correlation_id": "vonage-uuid-1"},
+        transfer_service=service,  # type: ignore[arg-type]
+    )
+
+    await bridge._maybe_handle_function_call(openai_socket, make_transfer_event())  # noqa: SLF001
+
+    assert service.transferred == ["vonage-uuid-1"]
+    output = openai_socket.sent[0]
+    assert output["type"] == "conversation.item.create"
+    assert output["item"]["type"] == "function_call_output"
+    assert output["item"]["call_id"] == "call-1"
+    assert json.loads(output["item"]["output"]) == {"status": "transferring"}
+    # No spoken follow-up: Vonage tears the WebSocket leg down right after.
+    assert all(event["type"] != "response.create" for event in openai_socket.sent)
+
+
+@pytest.mark.asyncio
+async def test_bridge_reports_failure_when_transfer_service_unavailable() -> None:
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),
+        call_context={"correlation_id": "vonage-uuid-1"},
+        transfer_service=None,
+    )
+
+    await bridge._maybe_handle_function_call(openai_socket, make_transfer_event())  # noqa: SLF001
+
+    output = openai_socket.sent[0]
+    assert json.loads(output["item"]["output"])["status"] == "failed"
+    assert openai_socket.sent[1]["type"] == "response.create"
+
+
+@pytest.mark.asyncio
+async def test_bridge_reports_failure_when_transfer_raises() -> None:
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    service = FakeTransferService(fail=True)
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),
+        call_context={"correlation_id": "vonage-uuid-1"},
+        transfer_service=service,  # type: ignore[arg-type]
+    )
+
+    await bridge._maybe_handle_function_call(openai_socket, make_transfer_event())  # noqa: SLF001
+
+    output = openai_socket.sent[0]
+    assert json.loads(output["item"]["output"])["status"] == "failed"
+    assert openai_socket.sent[1]["type"] == "response.create"
+
+
+@pytest.mark.asyncio
+async def test_bridge_rejects_unknown_function_call() -> None:
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),
+        transfer_service=FakeTransferService(),  # type: ignore[arg-type]
+    )
+
+    await bridge._maybe_handle_function_call(openai_socket, make_transfer_event(name="other_tool"))  # noqa: SLF001
+
+    output = openai_socket.sent[0]
+    assert "unknown tool" in json.loads(output["item"]["output"])["error"]
