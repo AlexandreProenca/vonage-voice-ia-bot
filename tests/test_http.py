@@ -1,0 +1,70 @@
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.settings import Settings
+
+
+def test_health_returns_ok() -> None:
+    app = create_app(Settings(openai_api_key="test"))
+    client = TestClient(app)
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_answer_returns_vonage_websocket_ncco_with_auth() -> None:
+    settings = Settings(
+        openai_api_key="test",
+        public_base_url="https://voice.example.com",
+        vonage_number="17607090100",
+        vonage_ws_auth_token="shared-secret",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+
+    response = client.get("/webhooks/answer?uuid=call-123&from=15551234567&to=17607090100")
+
+    assert response.status_code == 200
+    ncco = response.json()
+    connect = ncco[0]
+    endpoint = connect["endpoint"][0]
+    assert connect["action"] == "connect"
+    assert connect["eventUrl"] == ["https://voice.example.com/webhooks/event"]
+    assert connect["eventType"] == "synchronous"
+    assert endpoint["type"] == "websocket"
+    assert endpoint["uri"] == "wss://voice.example.com/voice"
+    assert endpoint["content-type"] == "audio/l16;rate=16000"
+    assert endpoint["authorization"] == {"type": "custom", "value": "Bearer shared-secret"}
+    assert endpoint["headers"]["correlation_id"] == "call-123"
+
+
+def test_singular_answer_webhook_alias_matches_vonage_configuration() -> None:
+    settings = Settings(
+        openai_api_key="test",
+        public_base_url="http://72.61.37.169:9999",
+        vonage_number="17607090100",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+
+    response = client.get("/webhook/answer?uuid=call-123&from=5548996383097&to=17607090100")
+
+    assert response.status_code == 200
+    ncco = response.json()
+    connect = ncco[0]
+    endpoint = connect["endpoint"][0]
+    assert connect["eventUrl"] == ["http://72.61.37.169:9999/webhooks/event"]
+    assert endpoint["uri"] == "ws://72.61.37.169:9999/voice"
+    assert endpoint["headers"]["correlation_id"] == "call-123"
+
+
+def test_singular_event_webhook_alias_accepts_vonage_events() -> None:
+    app = create_app(Settings(openai_api_key="test"))
+    client = TestClient(app)
+
+    response = client.post("/webhook/event", json={"status": "started"})
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
