@@ -3,17 +3,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import time
 from typing import Any, Optional
 from urllib.parse import parse_qs
 from uuid import uuid4
 
-from fastapi import FastAPI, Request, WebSocket, status
+from fastapi import FastAPI, Request, Response, WebSocket, status
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
+from app import metrics
 from app.bridge import OpenAIConnector, VoiceBridge
+from app.logging_setup import bind_call_id, configure_logging
 from app.mcp_tools import build_mcp_tools
 from app.observability import build_call_context, safe_call_context, trace_webhook
 from app.openai_realtime import openai_websocket_connector
+from app.otel import call_span, setup_tracing
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -26,7 +31,7 @@ def create_app(
     openai_connector: Optional[OpenAIConnector] = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    configure_logging(settings.log_level)
+    configure_logging(settings.log_level, settings.log_format)
 
     # Fail fast: an invalid MCP_SERVERS value should break the deploy, not the
     # first call that reaches initialize_realtime_session.
@@ -42,10 +47,15 @@ def create_app(
     app.state.settings = settings
     app.state.openai_connector = openai_connector or openai_websocket_connector
     app.state.active_calls = 0
+    setup_tracing(app, settings)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {"status": "ok", "active_calls": app.state.active_calls}
+
+    @app.get("/metrics")
+    async def metrics_endpoint() -> Response:
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/webhooks/answer")
     @app.get("/webhook/answer")
@@ -54,6 +64,7 @@ def create_app(
     async def answer(request: Request) -> JSONResponse:
         params = await _vonage_request_params(request)
         call_uuid = _param(params, "uuid") or str(uuid4())
+        bind_call_id(call_uuid)
         caller = _param(params, "from", "")
         called = _param(params, "to", settings.vonage_number)
 
@@ -161,31 +172,45 @@ def create_app(
                 app.state.active_calls,
                 settings.max_concurrent_calls,
             )
+            metrics.CALLS_TOTAL.labels(status="rejected_capacity").inc()
             await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
             return
+
+        call_context = build_call_context(websocket, settings)
+        call_id = call_context.get("correlation_id") or str(uuid4())
+        bind_call_id(call_id)
 
         bridge = VoiceBridge(
             settings,
             app.state.openai_connector,
-            call_context=build_call_context(websocket, settings),
+            call_context=call_context,
         )
         app.state.active_calls += 1
+        metrics.ACTIVE_CALLS.inc()
+        call_started = time.monotonic()
+        outcome = "completed"
         try:
-            await asyncio.wait_for(
-                bridge.run(websocket),
-                timeout=settings.max_call_duration_seconds,
-            )
+            with call_span(call_id):
+                await asyncio.wait_for(
+                    bridge.run(websocket),
+                    timeout=settings.max_call_duration_seconds,
+                )
         except asyncio.TimeoutError:
+            outcome = "timeout"
             logger.warning(
                 "Call exceeded max duration of %ds; closing",
                 settings.max_call_duration_seconds,
             )
             await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
         except Exception:
+            outcome = "error"
             logger.exception("Voice bridge failed")
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
         finally:
             app.state.active_calls -= 1
+            metrics.ACTIVE_CALLS.dec()
+            metrics.CALLS_TOTAL.labels(status=outcome).inc()
+            metrics.CALL_DURATION_SECONDS.observe(time.monotonic() - call_started)
 
     return app
 
@@ -226,13 +251,6 @@ def _is_authorized(websocket: WebSocket, settings: Settings) -> bool:
     return secrets.compare_digest(authorization, f"Bearer {expected}") or secrets.compare_digest(
         query_token,
         expected,
-    )
-
-
-def configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
 
 

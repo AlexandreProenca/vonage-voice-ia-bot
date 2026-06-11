@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     vonage_number: str = "17607090100"
     vonage_ws_auth_token: Optional[str] = None
     log_level: str = "INFO"
+    log_format: str = "text"
+    otel_enabled: bool = False
     openai_realtime_base_url: str = "wss://api.openai.com/v1/realtime"
     openai_safety_identifier: str = "vonage-voice-bot"
     mcp_servers: Optional[str] = None

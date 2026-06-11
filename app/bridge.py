@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Optional, Union
@@ -11,6 +12,7 @@ from typing import Any, Optional, Union
 import websockets.exceptions
 from fastapi import WebSocket
 
+from app import metrics
 from app.audio import (
     OPENAI_SAMPLE_RATE,
     VONAGE_SAMPLE_RATE,
@@ -50,6 +52,7 @@ class VoiceBridge:
         self.output_resampler = StreamingResampler(OPENAI_SAMPLE_RATE, VONAGE_SAMPLE_RATE)
         self.trace = trace or create_voice_trace(settings, call_context)
         self._assistant_audio_active = False
+        self._turn_started_at: Optional[float] = None
 
     async def run(self, vonage_ws: WebSocket) -> None:
         await self.trace.start()
@@ -91,8 +94,10 @@ class VoiceBridge:
             await self._prepare_for_reconnect(reason="openai_session_ended", attempts_left=attempts_left)
 
     async def _run_openai_session(self, vonage_ws: WebSocket) -> str:
+        connect_started = time.monotonic()
         async with self.openai_connector(self.settings) as openai_ws:
             await initialize_realtime_session(openai_ws, self.settings)
+            metrics.OPENAI_CONNECT_SECONDS.observe(time.monotonic() - connect_started)
             await self.trace.record_span(
                 "openai.realtime.session_update",
                 run_type="llm",
@@ -124,10 +129,12 @@ class VoiceBridge:
             return "vonage" if vonage_task in done else "openai"
 
     async def _prepare_for_reconnect(self, *, reason: str, attempts_left: int) -> None:
+        metrics.OPENAI_RECONNECTS_TOTAL.inc()
         self.input_resampler.reset()
         self.output_resampler.reset()
         self.output_chunker.clear()
         self._assistant_audio_active = False
+        self._turn_started_at = None
         await self.trace.record_span(
             "openai.realtime.reconnect",
             inputs={"reason": reason},
@@ -175,6 +182,9 @@ class VoiceBridge:
 
             event_type = event.get("type")
             self.trace.record_openai_event(event_type)
+            if event_type == "input_audio_buffer.speech_stopped":
+                # Anchor for time-to-first-audio: the caller just went silent.
+                self._turn_started_at = time.monotonic()
             if event_type == "response.output_audio.delta":
                 await self._send_audio_to_vonage(vonage_ws, event)
             elif event_type == "input_audio_buffer.speech_started":
@@ -198,12 +208,17 @@ class VoiceBridge:
                 await self._flush_vonage_audio(vonage_ws)
                 self._assistant_audio_active = False
             elif event_type == "error":
+                metrics.OPENAI_ERROR_EVENTS_TOTAL.inc()
                 logger.error("OpenAI Realtime error: %s", event.get("error", event))
 
     async def _send_audio_to_vonage(self, vonage_ws: WebSocket, event: dict[str, Any]) -> None:
         delta = event.get("delta")
         if not delta:
             return
+
+        if self._turn_started_at is not None:
+            metrics.TIME_TO_FIRST_AUDIO_SECONDS.observe(time.monotonic() - self._turn_started_at)
+            self._turn_started_at = None
 
         pcm24 = base64.b64decode(delta)
         pcm16 = self.output_resampler.process(pcm24)
@@ -229,6 +244,7 @@ class VoiceBridge:
         self.output_chunker.clear()
         self.output_resampler.reset()
         self._assistant_audio_active = False
+        metrics.BARGE_INS_TOTAL.inc()
         self.trace.record_barge_in()
         await vonage_ws.send_text(json.dumps({"action": "clear"}))
 
@@ -292,6 +308,7 @@ class VoiceBridge:
     async def _log_mcp_call_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
         if event_type == "response.mcp_call.failed":
+            metrics.MCP_CALLS_TOTAL.labels(status="failed").inc()
             logger.error("MCP tool call failed: %s", event)
             await self.trace.record_span(
                 "mcp.call",
@@ -303,6 +320,7 @@ class VoiceBridge:
         else:
             logger.info("MCP tool call event: %s item_id=%s", event_type, event.get("item_id"))
             if event_type == "response.mcp_call.completed":
+                metrics.MCP_CALLS_TOTAL.labels(status="completed").inc()
                 await self.trace.record_span(
                     "mcp.call",
                     run_type="tool",

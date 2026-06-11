@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: voice-bot
+    folder: Voice Bot
+    type: file
+    disableDeletion: false
+    options:
+      path: /var/lib/grafana/dashboards

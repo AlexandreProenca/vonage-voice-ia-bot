@@ -131,3 +131,14 @@ def test_event_webhook_tolerates_malformed_body() -> None:
 def test_create_app_fails_fast_on_invalid_mcp_config() -> None:
     with pytest.raises(McpConfigError):
         create_app(Settings(openai_api_key="test", mcp_servers="{not json"))
+
+
+def test_metrics_endpoint_exposes_prometheus_metrics() -> None:
+    app = create_app(Settings(openai_api_key="test"))
+    client = TestClient(app)
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert "voice_active_calls" in response.text
+    assert "voice_time_to_first_audio_seconds" in response.text

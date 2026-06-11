@@ -18,7 +18,7 @@ Audio path:
 - Resampling: streaming `soxr` resamplers (16 kHz ↔ 24 kHz) that keep filter state across chunks, one per direction per call; the output resampler is flushed at the end of each response and reset on barge-in.
 - Turn-taking and barge-in: OpenAI Server VAD with `interrupt_response=true`; on `input_audio_buffer.speech_started`, the app sends Vonage `{"action":"clear"}` only when assistant audio is actively queued or playing.
 - Tools: optional OpenAI Realtime MCP tools configured with `MCP_SERVERS`.
-- Observability: optional LangSmith traces for webhooks, voice sessions, Realtime events, MCP events, and aggregate audio counters.
+- Observability: Prometheus metrics at `/metrics`, structured JSON logs with per-call correlation ids (Loki-ready), optional OpenTelemetry traces (OTLP), and optional LangSmith traces for LLM-level inspection.
 
 ## Run locally
 
@@ -90,6 +90,7 @@ opens a paid OpenAI Realtime session); the app logs a warning at startup.
   conversation context.
 - Invalid `MCP_SERVERS` JSON fails at startup instead of on the first call.
 - `GET /health` reports `active_calls` alongside `status`.
+- `GET /metrics` exposes Prometheus metrics (see Observability).
 - The container shuts down gracefully: uvicorn drains calls for up to 30s
   (`--timeout-graceful-shutdown`) and Docker Compose waits 45s
   (`stop_grace_period`) before SIGKILL.
@@ -128,6 +129,36 @@ Supported fields per MCP entry:
 If an MCP server requests approval, the app rejects it by default to avoid
 hanging the phone call. Set `MCP_AUTO_APPROVE=true` only for tool surfaces that
 are safe to run without a human approval step.
+
+## Observability (Prometheus / Loki / Tempo / Grafana)
+
+The app instruments itself natively:
+
+- **Metrics** (`GET /metrics`, Prometheus format):
+  - `voice_active_calls`, `voice_calls_total{status}` (completed/error/timeout/rejected_capacity), `voice_call_duration_seconds`;
+  - `voice_time_to_first_audio_seconds` — latency from the caller going silent to the first assistant audio delta (the key realtime UX metric);
+  - `voice_openai_connect_seconds`, `voice_openai_reconnects_total`, `voice_openai_error_events_total`;
+  - `voice_barge_ins_total`, `voice_mcp_calls_total{status}`.
+- **Logs**: set `LOG_FORMAT=json` for structured JSON logs; every line carries the
+  `call_id` (Vonage call uuid) so concurrent calls can be filtered in Loki.
+  Logging is non-blocking (queue + writer thread) so stdout never stalls the audio loop.
+- **Traces**: set `OTEL_ENABLED=true` plus the standard `OTEL_EXPORTER_OTLP_ENDPOINT`
+  to export OpenTelemetry traces (FastAPI auto-instrumentation + a `voice.call`
+  span per bridged call) to any OTLP backend, e.g. Tempo.
+
+A ready-to-run local stack lives in `docker-compose.observability.yml`
+(Prometheus, Loki + Promtail, Tempo, Grafana with provisioned datasources and a
+voice-bot dashboard):
+
+```bash
+make obs-up      # app + observability stack
+# Grafana:    http://localhost:3000  (anonymous admin, dashboard "Vonage Voice Bot")
+# Prometheus: http://localhost:9090
+make obs-down
+```
+
+The overlay file switches the app to `LOG_FORMAT=json` and `OTEL_ENABLED=true`
+automatically. Production deploys that use only `docker-compose.yml` are unaffected.
 
 ## LangSmith observability
 

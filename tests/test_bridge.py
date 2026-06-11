@@ -1,12 +1,14 @@
 import asyncio
 import base64
 import json
+import time
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 from starlette.websockets import WebSocketDisconnect
 
 from app.audio import VONAGE_FRAME_BYTES
@@ -189,6 +191,25 @@ async def test_bridge_gives_up_after_exhausting_reconnect_attempts() -> None:
         await bridge.run(vonage_socket)  # type: ignore[arg-type]
 
     assert len(connections) == 2
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_time_to_first_audio_metric() -> None:
+    settings = Settings(openai_api_key="test")
+    vonage_socket = FakeVonageWebSocket()
+    bridge = VoiceBridge(settings, lambda _: FakeOpenAIContext(FakeOpenAISocket()))
+    bridge._turn_started_at = time.monotonic() - 0.5  # noqa: SLF001
+
+    before = REGISTRY.get_sample_value("voice_time_to_first_audio_seconds_count") or 0.0
+    audio = base64.b64encode(np.zeros(480, dtype="<i2").tobytes()).decode("ascii")
+    await bridge._send_audio_to_vonage(  # noqa: SLF001
+        vonage_socket,  # type: ignore[arg-type]
+        {"type": "response.output_audio.delta", "delta": audio},
+    )
+    after = REGISTRY.get_sample_value("voice_time_to_first_audio_seconds_count")
+
+    assert after == before + 1
+    assert bridge._turn_started_at is None  # noqa: SLF001
 
 
 def test_voice_rejects_call_over_concurrency_limit() -> None:
