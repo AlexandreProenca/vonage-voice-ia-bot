@@ -45,13 +45,14 @@ async def initialize_realtime_session(socket: RealtimeSocket, settings: Settings
         "audio": {
             "input": {
                 "format": {"type": "audio/pcm", "rate": 24000},
+                # semantic_vad only triggers on audio that sounds like real
+                # speech, so line echo of the bot's own voice no longer cancels
+                # responses mid-sentence (turn_detected loop).
                 "turn_detection": {
-                    "type": "server_vad",
+                    "type": "semantic_vad",
+                    "eagerness": "auto",
                     "create_response": True,
                     "interrupt_response": True,
-                    "silence_duration_ms": 500,
-                    "prefix_padding_ms": 300,
-                    "idle_timeout_ms": 10000,
                 },
             },
             "output": {
