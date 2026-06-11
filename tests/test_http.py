@@ -1,17 +1,19 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.mcp_tools import McpConfigError
 from app.settings import Settings
 
 
-def test_health_returns_ok() -> None:
+def test_health_returns_ok_and_active_call_count() -> None:
     app = create_app(Settings(openai_api_key="test"))
     client = TestClient(app)
 
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "active_calls": 0}
 
 
 def test_answer_returns_vonage_websocket_ncco_with_auth() -> None:
@@ -110,3 +112,22 @@ def test_singular_event_webhook_alias_accepts_vonage_events() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+def test_event_webhook_tolerates_malformed_body() -> None:
+    app = create_app(Settings(openai_api_key="test"))
+    client = TestClient(app)
+
+    response = client.post(
+        "/webhooks/event",
+        content=b"not-json",
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+
+
+def test_create_app_fails_fast_on_invalid_mcp_config() -> None:
+    with pytest.raises(McpConfigError):
+        create_app(Settings(openai_api_key="test", mcp_servers="{not json"))

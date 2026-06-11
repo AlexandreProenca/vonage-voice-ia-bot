@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Optional, Union
 
+import websockets.exceptions
 from fastapi import WebSocket
 
 from app.audio import (
@@ -23,6 +24,14 @@ from app.settings import Settings
 logger = logging.getLogger(__name__)
 
 OpenAIConnector = Callable[[Settings], AbstractAsyncContextManager[RealtimeSocket]]
+
+# Failures of the OpenAI leg that should not drop the caller: the bridge
+# reconnects and starts a fresh Realtime session within the same call.
+RECONNECTABLE_ERRORS: tuple[type[BaseException], ...] = (
+    websockets.exceptions.WebSocketException,
+    OSError,
+    asyncio.TimeoutError,
+)
 
 
 class VoiceBridge:
@@ -45,39 +54,85 @@ class VoiceBridge:
     async def run(self, vonage_ws: WebSocket) -> None:
         await self.trace.start()
         try:
-            async with self.openai_connector(self.settings) as openai_ws:
-                await initialize_realtime_session(openai_ws, self.settings)
-                await self.trace.record_span(
-                    "openai.realtime.session_update",
-                    run_type="llm",
-                    inputs={
-                        "model": self.settings.openai_realtime_model,
-                        "voice": self.settings.openai_voice,
-                        "mcp_configured": bool(self.settings.mcp_servers),
-                    },
-                    outputs={"sent": True},
-                )
-
-                tasks = [
-                    asyncio.create_task(self._vonage_to_openai(vonage_ws, openai_ws)),
-                    asyncio.create_task(self._openai_to_vonage(openai_ws, vonage_ws)),
-                ]
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-
-                for task in pending:
-                    task.cancel()
-
-                await asyncio.gather(*pending, return_exceptions=True)
-
-                for task in done:
-                    exc = task.exception()
-                    if exc:
-                        raise exc
-
+            await self._run_with_reconnect(vonage_ws)
             await self.trace.end(status="completed")
-        except Exception as exc:
-            await self.trace.end(status="error", error=str(exc))
+        except BaseException as exc:
+            # BaseException so CancelledError (e.g. call duration timeout)
+            # still flushes the trace and stops the uploader task.
+            await self.trace.end(status="error", error=str(exc) or exc.__class__.__name__)
             raise
+
+    async def _run_with_reconnect(self, vonage_ws: WebSocket) -> None:
+        attempts_left = max(self.settings.openai_reconnect_attempts, 0)
+        while True:
+            try:
+                ended_by = await self._run_openai_session(vonage_ws)
+            except RECONNECTABLE_ERRORS as exc:
+                if attempts_left <= 0:
+                    raise
+                attempts_left -= 1
+                logger.warning(
+                    "OpenAI session failed (%s); reconnecting (%d attempts left)",
+                    exc,
+                    attempts_left,
+                )
+                await self._prepare_for_reconnect(reason=str(exc) or exc.__class__.__name__, attempts_left=attempts_left)
+                continue
+
+            if ended_by == "vonage":
+                return
+            # OpenAI closed the socket cleanly (e.g. session duration limit)
+            # while the caller is still connected.
+            if attempts_left <= 0:
+                logger.warning("OpenAI session ended with no reconnect attempts left; ending call")
+                return
+            attempts_left -= 1
+            logger.info("OpenAI session ended; reconnecting (%d attempts left)", attempts_left)
+            await self._prepare_for_reconnect(reason="openai_session_ended", attempts_left=attempts_left)
+
+    async def _run_openai_session(self, vonage_ws: WebSocket) -> str:
+        async with self.openai_connector(self.settings) as openai_ws:
+            await initialize_realtime_session(openai_ws, self.settings)
+            await self.trace.record_span(
+                "openai.realtime.session_update",
+                run_type="llm",
+                inputs={
+                    "model": self.settings.openai_realtime_model,
+                    "voice": self.settings.openai_voice,
+                    "mcp_configured": bool(self.settings.mcp_servers),
+                },
+                outputs={"sent": True},
+            )
+
+            vonage_task = asyncio.create_task(self._vonage_to_openai(vonage_ws, openai_ws))
+            openai_task = asyncio.create_task(self._openai_to_vonage(openai_ws, vonage_ws))
+            done, pending = await asyncio.wait(
+                {vonage_task, openai_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            for task in pending:
+                task.cancel()
+
+            await asyncio.gather(*pending, return_exceptions=True)
+
+            for task in done:
+                exc = task.exception()
+                if exc:
+                    raise exc
+
+            return "vonage" if vonage_task in done else "openai"
+
+    async def _prepare_for_reconnect(self, *, reason: str, attempts_left: int) -> None:
+        self.input_resampler.reset()
+        self.output_resampler.reset()
+        self.output_chunker.clear()
+        self._assistant_audio_active = False
+        await self.trace.record_span(
+            "openai.realtime.reconnect",
+            inputs={"reason": reason},
+            outputs={"attempts_left": attempts_left},
+        )
 
     async def _vonage_to_openai(self, vonage_ws: WebSocket, openai_ws: RealtimeSocket) -> None:
         while True:

@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     mcp_servers: Optional[str] = None
     mcp_tool_choice: str = "auto"
     mcp_auto_approve: bool = False
+    max_concurrent_calls: int = 20
+    max_call_duration_seconds: int = 3600
+    openai_reconnect_attempts: int = 2
     langsmith_tracing: bool = False
     langsmith_api_key: Optional[str] = None
     langsmith_project: str = "vonage-voice-bot"

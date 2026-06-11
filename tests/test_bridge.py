@@ -119,6 +119,90 @@ async def test_bridge_does_not_clear_vonage_when_no_assistant_audio_is_active() 
     assert vonage_socket.sent_text == []
 
 
+class FailingOpenAISocket:
+    """Realtime socket that dies with a connection error mid-session."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send(self, message: str) -> None:
+        self.sent.append(json.loads(message))
+
+    def __aiter__(self) -> "FailingOpenAISocket":
+        return self
+
+    async def __anext__(self) -> str:
+        raise OSError("connection reset")
+
+
+class ClosingOpenAISocket:
+    """Realtime socket that closes cleanly right after the session starts."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send(self, message: str) -> None:
+        self.sent.append(json.loads(message))
+
+    def __aiter__(self) -> "ClosingOpenAISocket":
+        return self
+
+    async def __anext__(self) -> str:
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_bridge_reconnects_to_openai_after_connection_error() -> None:
+    settings = Settings(openai_api_key="test", openai_reconnect_attempts=1)
+    sockets = [FailingOpenAISocket(), ClosingOpenAISocket()]
+    connections: list[Any] = []
+
+    def connector(_: Settings) -> FakeOpenAIContext:
+        socket = sockets[len(connections)]
+        connections.append(socket)
+        return FakeOpenAIContext(socket)  # type: ignore[arg-type]
+
+    vonage_socket = FakeVonageWebSocket()
+    bridge = VoiceBridge(settings, connector)
+
+    await bridge.run(vonage_socket)  # type: ignore[arg-type]
+
+    assert len(connections) == 2
+    assert connections[0].sent[0]["type"] == "session.update"
+    assert connections[1].sent[0]["type"] == "session.update"
+
+
+@pytest.mark.asyncio
+async def test_bridge_gives_up_after_exhausting_reconnect_attempts() -> None:
+    settings = Settings(openai_api_key="test", openai_reconnect_attempts=1)
+    connections: list[Any] = []
+
+    def connector(_: Settings) -> FakeOpenAIContext:
+        socket = FailingOpenAISocket()
+        connections.append(socket)
+        return FakeOpenAIContext(socket)  # type: ignore[arg-type]
+
+    vonage_socket = FakeVonageWebSocket()
+    bridge = VoiceBridge(settings, connector)
+
+    with pytest.raises(OSError):
+        await bridge.run(vonage_socket)  # type: ignore[arg-type]
+
+    assert len(connections) == 2
+
+
+def test_voice_rejects_call_over_concurrency_limit() -> None:
+    settings = Settings(openai_api_key="test", vonage_ws_auth_token=None, max_concurrent_calls=0)
+    app = create_app(settings)
+    client = TestClient(app)
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/voice") as websocket:
+            websocket.receive_text()
+
+    assert exc_info.value.code == 1013
+
+
 def test_voice_rejects_invalid_token() -> None:
     settings = Settings(openai_api_key="test", vonage_ws_auth_token="shared-secret")
     app = create_app(settings)

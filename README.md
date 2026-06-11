@@ -76,6 +76,24 @@ If `VONAGE_WS_AUTH_TOKEN` is set, the NCCO includes custom WebSocket authorizati
 {"type":"custom","value":"Bearer change-this-shared-token"}
 ```
 
+If the token is unset, `/voice` accepts unauthenticated connections (each one
+opens a paid OpenAI Realtime session); the app logs a warning at startup.
+
+## Resilience
+
+- `MAX_CONCURRENT_CALLS` (default 20): additional calls are rejected with
+  WebSocket close code 1013 before any OpenAI session is opened.
+- `MAX_CALL_DURATION_SECONDS` (default 3600): hard cap per call.
+- `OPENAI_RECONNECT_ATTEMPTS` (default 2): if the OpenAI Realtime socket drops
+  or closes mid-call, the bridge reconnects and starts a fresh session while
+  keeping the caller on the line. The new session does not retain prior
+  conversation context.
+- Invalid `MCP_SERVERS` JSON fails at startup instead of on the first call.
+- `GET /health` reports `active_calls` alongside `status`.
+- The container shuts down gracefully: uvicorn drains calls for up to 30s
+  (`--timeout-graceful-shutdown`) and Docker Compose waits 45s
+  (`stop_grace_period`) before SIGKILL.
+
 ## MCP servers
 
 Set `MCP_SERVERS` to a JSON list of remote MCP servers or OpenAI-managed connectors.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from typing import Any, Optional
@@ -10,6 +11,7 @@ from fastapi import FastAPI, Request, WebSocket, status
 from fastapi.responses import JSONResponse
 
 from app.bridge import OpenAIConnector, VoiceBridge
+from app.mcp_tools import build_mcp_tools
 from app.observability import build_call_context, safe_call_context, trace_webhook
 from app.openai_realtime import openai_websocket_connector
 from app.settings import Settings
@@ -26,13 +28,24 @@ def create_app(
     settings = settings or Settings()
     configure_logging(settings.log_level)
 
+    # Fail fast: an invalid MCP_SERVERS value should break the deploy, not the
+    # first call that reaches initialize_realtime_session.
+    build_mcp_tools(settings.mcp_servers)
+
+    if not settings.vonage_ws_auth_token:
+        logger.warning(
+            "VONAGE_WS_AUTH_TOKEN is not set; /voice accepts unauthenticated "
+            "connections and each one opens a paid OpenAI Realtime session"
+        )
+
     app = FastAPI(title="Vonage Voice Bot", version="0.1.0")
     app.state.settings = settings
     app.state.openai_connector = openai_connector or openai_websocket_connector
+    app.state.active_calls = 0
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "active_calls": app.state.active_calls}
 
     @app.get("/webhooks/answer")
     @app.get("/webhook/answer")
@@ -90,7 +103,13 @@ def create_app(
     @app.post("/webhooks/event")
     @app.post("/webhook/event")
     async def event(request: Request) -> JSONResponse:
-        payload = await request.json()
+        try:
+            payload = await request.json()
+        except Exception:
+            logger.warning("Vonage event webhook with malformed body; ignoring")
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         logger.info("Vonage call event: %s", payload)
 
         if payload.get("status") in FAILURE_STATUSES:
@@ -136,16 +155,37 @@ def create_app(
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
             return
 
+        if app.state.active_calls >= settings.max_concurrent_calls:
+            logger.warning(
+                "Rejecting call: %d active calls (limit %d)",
+                app.state.active_calls,
+                settings.max_concurrent_calls,
+            )
+            await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+            return
+
         bridge = VoiceBridge(
             settings,
             app.state.openai_connector,
             call_context=build_call_context(websocket, settings),
         )
+        app.state.active_calls += 1
         try:
-            await bridge.run(websocket)
+            await asyncio.wait_for(
+                bridge.run(websocket),
+                timeout=settings.max_call_duration_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Call exceeded max duration of %ds; closing",
+                settings.max_call_duration_seconds,
+            )
+            await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
         except Exception:
             logger.exception("Voice bridge failed")
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+        finally:
+            app.state.active_calls -= 1
 
     return app
 
