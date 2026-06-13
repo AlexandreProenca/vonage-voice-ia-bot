@@ -294,3 +294,41 @@ def test_registry_uses_per_minute_pricing_when_configured() -> None:
     record = registry.history[0]
     assert record.cost_usd == pytest.approx(0.075)  # 1.5 min * $0.05
     assert record.total_tokens == 5000  # tokens still tracked for reports
+
+
+def test_registry_sweeps_orphaned_active_records() -> None:
+    import time as _time
+
+    registry = CallRegistry(stale_active_seconds=0)  # everything older than "now" is stale
+    registry.handle_vonage_event({"uuid": "orphan", "from": "a", "to": "b", "status": "answered"})
+    assert "orphan" in registry.active
+    assert registry._find_record("orphan") is not None
+
+    _time.sleep(0.01)  # ensure updated_at is in the past relative to the next sweep
+    version_before = registry.version
+    swept = registry.sweep_stale()
+
+    assert swept == 1
+    assert registry.active == {}
+    assert registry._find_record("orphan") is None  # also gone from the index
+    assert registry.version > version_before
+
+
+def test_registry_keeps_fresh_active_records_when_sweeping() -> None:
+    registry = CallRegistry(stale_active_seconds=3600)
+    registry.handle_vonage_event({"uuid": "live", "from": "a", "to": "b", "status": "answered"})
+    assert registry.sweep_stale() == 0
+    assert "live" in registry.active
+
+
+def test_handle_event_sweeps_opportunistically() -> None:
+    import time as _time
+
+    registry = CallRegistry(stale_active_seconds=0)
+    registry.handle_vonage_event({"uuid": "orphan", "from": "a", "to": "b", "status": "answered"})
+    _time.sleep(0.01)
+    # a later, unrelated event triggers the opportunistic sweep
+    registry.handle_vonage_event({"uuid": "fresh", "from": "c", "to": "d", "status": "answered"})
+
+    assert "orphan" not in registry.active
+    assert "fresh" in registry.active

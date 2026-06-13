@@ -82,12 +82,27 @@ class VoiceBridge:
         try:
             await self._capture_call_metadata(vonage_ws)
             await self._run_with_reconnect(vonage_ws)
+            await self._drain_memory_tasks()
             await self.trace.end(status="completed")
         except BaseException as exc:
             # BaseException so CancelledError (e.g. call duration timeout)
             # still flushes the trace and stops the uploader task.
+            await self._drain_memory_tasks()
             await self.trace.end(status="error", error=str(exc) or exc.__class__.__name__)
             raise
+
+    async def _drain_memory_tasks(self) -> None:
+        """Waits for in-flight Redis writes so the last turns of the call are
+        not lost when the bridge tears down (tasks would otherwise be GC'd)."""
+        if not self._memory_tasks:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*self._memory_tasks, return_exceptions=True),
+                timeout=3,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Conversation memory writes did not drain within 3s")
 
     async def _run_with_reconnect(self, vonage_ws: WebSocket) -> None:
         attempts_left = max(self.settings.openai_reconnect_attempts, 0)

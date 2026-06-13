@@ -22,6 +22,12 @@ DEFAULT_PRICING = {
 }
 
 
+# No real call survives the 1h duration cap; an active record older than this
+# is an orphan (missed "completed" webhook, crash mid-call) and is swept so the
+# in-memory `active` map can't grow without bound.
+STALE_ACTIVE_SECONDS = 4 * 3600
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -81,7 +87,9 @@ class CallRegistry:
         history_limit: int = 200,
         on_completed: Optional[Callable[[CallRecord], None]] = None,
         pricing: Optional[dict[str, float]] = None,
+        stale_active_seconds: int = STALE_ACTIVE_SECONDS,
     ) -> None:
+        self.stale_active_seconds = stale_active_seconds
         self.active: dict[str, CallRecord] = {}
         self.history: deque[CallRecord] = deque(maxlen=history_limit)
         self.on_completed = on_completed
@@ -97,7 +105,28 @@ class CallRegistry:
         # snapshot only when this changes, so an idle dashboard costs nothing.
         self.version = 0
 
+    def sweep_stale(self) -> int:
+        """Drops orphaned active records (no 'completed' webhook ever arrived).
+
+        Bounds the active map: without this a missed completion webhook would
+        leak a record forever. Called opportunistically whenever events flow.
+        """
+        cutoff = _now().timestamp() - self.stale_active_seconds
+        stale = [
+            uuid
+            for uuid, record in self.active.items()
+            if (record.updated_at.timestamp() if record.updated_at else 0) < cutoff
+        ]
+        for uuid in stale:
+            self.active.pop(uuid, None)
+            self._index.pop(uuid, None)
+        if stale:
+            logger.warning("Swept %d orphaned active call(s): %s", len(stale), stale)
+            self.version += 1
+        return len(stale)
+
     def handle_vonage_event(self, payload: dict[str, Any]) -> None:
+        self.sweep_stale()
         call_uuid = payload.get("uuid")
         if not call_uuid or str(payload.get("to", "")).startswith("ws"):
             return

@@ -676,3 +676,44 @@ async def test_bridge_records_end_call_tool_usage() -> None:
 
     assert bridge._end_call_requested  # noqa: SLF001
     assert registry.active["u1"].tools == {"end_call": 1}
+
+
+@pytest.mark.asyncio
+async def test_drain_memory_tasks_waits_for_pending_writes() -> None:
+    settings = Settings(openai_api_key="test")
+    memory = FakeMemory()
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(FakeOpenAISocket()),
+        call_context={"correlation_id": "u1", "caller": "17815010100"},
+        memory=memory,  # type: ignore[arg-type]
+    )
+
+    bridge._remember(role="user", text="remember me")  # noqa: SLF001
+    # create_task scheduled the write but it has not run yet (no await point)
+    assert memory.appended == []
+
+    await bridge._drain_memory_tasks()  # noqa: SLF001
+
+    assert ("17815010100", "user", "remember me", "u1") in memory.appended
+    assert not bridge._memory_tasks  # noqa: SLF001 — drained set is empty
+
+
+@pytest.mark.asyncio
+async def test_run_drains_memory_before_returning() -> None:
+    settings = Settings(openai_api_key="test")
+    memory = FakeMemory()
+    socket = ScriptedOpenAISocket(
+        [{"type": "conversation.item.input_audio_transcription.completed", "transcript": "hello there"}]
+    )
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "u1", "caller": "17815010100"},
+        memory=memory,  # type: ignore[arg-type]
+    )
+
+    await bridge.run(FakeVonageWebSocket())  # type: ignore[arg-type]
+
+    # the user transcript write completed before run() returned
+    assert any(text == "hello there" for _, _, text, _ in memory.appended)
