@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from pathlib import Path
@@ -7,7 +9,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -88,12 +90,48 @@ async def dashboard_page() -> FileResponse:
     return FileResponse(DASHBOARD_HTML, media_type="text/html")
 
 
+def _build_snapshot(request: Request) -> dict[str, Any]:
+    snapshot = request.app.state.call_registry.snapshot()
+    snapshot["stats"]["max_concurrent_calls"] = request.app.state.settings.max_concurrent_calls
+    return snapshot
+
+
 @router.get("/dashboard/api/calls")
 async def calls_snapshot(request: Request) -> JSONResponse:
     _require_token(request)
-    snapshot = request.app.state.call_registry.snapshot()
-    snapshot["stats"]["max_concurrent_calls"] = request.app.state.settings.max_concurrent_calls
-    return JSONResponse(snapshot)
+    return JSONResponse(_build_snapshot(request))
+
+
+@router.get("/dashboard/api/stream")
+async def calls_stream(request: Request) -> StreamingResponse:
+    _require_token(request)
+    registry = request.app.state.call_registry
+
+    async def event_generator() -> Any:
+        last_version = -1
+        idle_ticks = 0
+        # ~1s reaction time; snapshot() only runs when the registry changed.
+        poll_interval = 1.0
+        keepalive_after = 15  # seconds of no change before a comment ping
+        while True:
+            if await request.is_disconnected():
+                break
+            if registry.version != last_version:
+                last_version = registry.version
+                idle_ticks = 0
+                yield f"data: {json.dumps(_build_snapshot(request))}\n\n"
+            else:
+                idle_ticks += 1
+                if idle_ticks >= keepalive_after:
+                    idle_ticks = 0
+                    yield ": keepalive\n\n"
+            await asyncio.sleep(poll_interval)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 def _config_payload(request: Request) -> dict[str, Any]:

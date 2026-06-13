@@ -1,3 +1,6 @@
+import json
+
+import pytest
 from fastapi.testclient import TestClient
 
 from app.call_registry import CallRegistry
@@ -235,3 +238,76 @@ def test_config_exposes_and_updates_agent_prompt() -> None:
 
     # too short to be a real prompt
     assert client.put("/dashboard/api/config", headers=auth(), json={"agent_prompt": "hi"}).status_code == 422
+
+
+def test_registry_version_bumps_on_mutation() -> None:
+    registry = CallRegistry()
+    v0 = registry.version
+    registry.handle_vonage_event({"uuid": "u1", "from": "a", "to": "b", "status": "answered"})
+    assert registry.version > v0
+    v1 = registry.version
+    registry.record_usage("u1", {"total_tokens": 10})
+    assert registry.version > v1
+    # no-op events (ws leg) must not bump the version
+    v2 = registry.version
+    registry.handle_vonage_event({"uuid": "ws1", "to": "ws://x/voice", "status": "started"})
+    assert registry.version == v2
+
+
+def test_registry_index_is_o1_and_survives_history_eviction() -> None:
+    registry = CallRegistry(history_limit=2)
+    for i in range(3):
+        uid = f"u{i}"
+        registry.handle_vonage_event({"uuid": uid, "from": "a", "to": "b", "status": "answered"})
+        registry.handle_vonage_event({"uuid": uid, "status": "completed", "duration": "5"})
+
+    assert registry._find_record("u0") is None  # evicted from history (maxlen=2)
+    assert registry._find_record("u2") is not None
+    assert len(registry._index) == 2
+
+
+def test_stream_requires_token() -> None:
+    client = make_client()
+    assert client.get("/dashboard/api/stream").status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_stream_emits_event_stream_and_first_snapshot() -> None:
+    # Drive the generator directly (TestClient + infinite SSE generator hangs):
+    # assert the first frame carries a fresh snapshot. Uses the pytest-asyncio
+    # loop — asyncio.run() here would corrupt later TestClient-based tests.
+    import asyncio
+
+    from starlette.requests import Request
+
+    from app.dashboard import calls_stream
+
+    settings = Settings(openai_api_key="test", dashboard_token="secret")
+    app = create_app(settings=settings)
+    app.state.call_registry.handle_vonage_event(
+        {"uuid": "u1", "from": "17815010100", "to": "17607090100", "status": "answered"}
+    )
+
+    async def _receive() -> dict:
+        await asyncio.sleep(3600)  # never delivers a disconnect during the test
+        return {"type": "http.request"}
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "headers": [],
+        "query_string": b"token=secret",
+        "app": app,
+    }
+    request = Request(scope, receive=_receive)
+    response = await calls_stream(request)
+    agen = response.body_iterator
+    try:
+        frame = await agen.__anext__()
+    finally:
+        await agen.aclose()
+
+    assert frame.startswith("data: ")
+    data = json.loads(frame[len("data: ") :])
+    assert data["stats"]["active_count"] == 1
+    assert data["active"][0]["caller"] == "17815010100"

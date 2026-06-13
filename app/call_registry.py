@@ -90,6 +90,12 @@ class CallRegistry:
         # mcp_call items can surface on more than one Realtime event; count
         # each item id once.
         self._counted_tool_items: set[str] = set()
+        # uuid -> record covering both active and history, so lookups are O(1)
+        # instead of scanning the history deque on every token/tool event.
+        self._index: dict[str, CallRecord] = {}
+        # Bumped on every mutation; the SSE stream recomputes and pushes a
+        # snapshot only when this changes, so an idle dashboard costs nothing.
+        self.version = 0
 
     def handle_vonage_event(self, payload: dict[str, Any]) -> None:
         call_uuid = payload.get("uuid")
@@ -104,6 +110,7 @@ class CallRegistry:
                 return
             record = CallRecord(uuid=call_uuid, started_at=_now())
             self.active[call_uuid] = record
+            self._index[call_uuid] = record
 
         record.updated_at = _now()
         record.conversation_uuid = payload.get("conversation_uuid") or record.conversation_uuid
@@ -127,21 +134,27 @@ class CallRegistry:
             per_minute = self.pricing.get("per_minute")
             if per_minute and record.duration_seconds:
                 record.cost_usd = round(record.duration_seconds / 60 * per_minute, 6)
+            # appendleft on a full deque drops the oldest; evict it from the index.
+            if len(self.history) == self.history.maxlen:
+                self._index.pop(self.history[-1].uuid, None)
             self.history.appendleft(self.active.pop(call_uuid))
             if self.on_completed is not None:
                 try:
                     self.on_completed(record)
                 except Exception:  # persistence must never break webhook handling
                     logger.warning("on_completed callback failed for call %s", call_uuid, exc_info=True)
+        self.version += 1
 
     def handle_answer(self, call_uuid: str, caller: str, called: str) -> None:
         record = self.active.get(call_uuid)
         if record is None:
             record = CallRecord(uuid=call_uuid, started_at=_now())
             self.active[call_uuid] = record
+            self._index[call_uuid] = record
         record.caller = caller or record.caller
         record.called = called or record.called
         record.updated_at = _now()
+        self.version += 1
 
     def mark_transferred(self, call_uuid: str, reason: str = "") -> None:
         record = self._find_record(call_uuid)
@@ -150,15 +163,10 @@ class CallRegistry:
         record.transferred = True
         record.transfer_reason = reason or None
         record.updated_at = _now()
+        self.version += 1
 
     def _find_record(self, call_uuid: str) -> Optional[CallRecord]:
-        record = self.active.get(call_uuid)
-        if record is not None:
-            return record
-        for item in self.history:
-            if item.uuid == call_uuid:
-                return item
-        return None
+        return self._index.get(call_uuid)
 
     def record_tool_call(
         self,
@@ -188,6 +196,7 @@ class CallRegistry:
             if record is not None:
                 record.tools[name] = record.tools.get(name, 0) + 1
                 record.updated_at = _now()
+        self.version += 1
 
     def record_usage(self, call_uuid: Optional[str], usage: dict[str, Any]) -> None:
         if not call_uuid:
@@ -211,6 +220,7 @@ class CallRegistry:
 
         record.cost_usd = self._compute_cost(record)
         record.updated_at = _now()
+        self.version += 1
 
     def record_transcription_usage(self, call_uuid: Optional[str], usage: dict[str, Any]) -> None:
         if not call_uuid:
@@ -225,6 +235,7 @@ class CallRegistry:
             record.transcription_output_tokens += int(usage.get("output_tokens") or 0)
         record.cost_usd = self._compute_cost(record)
         record.updated_at = _now()
+        self.version += 1
 
     def _compute_cost(self, record: CallRecord) -> float:
         # input text/audio counts include the cached portion, billed separately.

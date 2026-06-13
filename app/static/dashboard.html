@@ -141,7 +141,7 @@ function saveToken() {
   token = $("tokenInput").value.trim();
   localStorage.setItem("dash_token", token);
   $("gate").style.display = "none";
-  refresh(); loadConfig();
+  connectStream(); loadConfig();
 }
 
 function gate() { $("gate").style.display = "flex"; $("statusDot").classList.remove("ok"); }
@@ -235,15 +235,22 @@ function render() {
     </tr>`).join("") : `<tr><td colspan="4" class="empty">Nenhuma ferramenta usada ainda</td></tr>`;
 }
 
-async function refresh() {
-  try {
-    snapshot = await api("/dashboard/api/calls");
+let eventSource = null;
+
+function connectStream() {
+  if (eventSource) eventSource.close();
+  // EventSource can't send headers, so the token goes in the query string.
+  eventSource = new EventSource("/dashboard/api/stream?token=" + encodeURIComponent(token));
+  eventSource.onmessage = (event) => {
+    snapshot = JSON.parse(event.data);
     $("statusDot").classList.add("ok");
     $("lastUpdate").textContent = "atualizado " + new Date().toLocaleTimeString("pt-BR");
     render();
-  } catch (e) {
-    if (e.message !== "auth") $("statusDot").classList.remove("ok");
-  }
+  };
+  eventSource.onerror = () => {
+    // Browser auto-reconnects; just reflect the dropped connection.
+    $("statusDot").classList.remove("ok");
+  };
 }
 
 let CFG = null;
@@ -328,9 +335,10 @@ function toast(msg, err = false) {
   setTimeout(() => { el.style.display = "none"; }, 3500);
 }
 
-if (!token) gate(); else { refresh(); loadConfig(); }
-setInterval(refresh, 2000);
-setInterval(render, 1000); // tick live durations between polls
+if (!token) gate(); else { connectStream(); loadConfig(); }
+// Updates arrive via SSE; this only re-renders so live call durations keep
+// ticking between server pushes.
+setInterval(render, 1000);
 </script>
 </body>
 </html>
