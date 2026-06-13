@@ -15,6 +15,10 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from app import metrics
 from app.bridge import OpenAIConnector, VoiceBridge
 from app.call_control import CallTransferService
+from app.call_registry import CallRegistry
+from app.call_store import CallStore
+from app.dashboard import router as dashboard_router
+from app.memory import ConversationMemory
 from app.logging_setup import bind_call_id, configure_logging
 from app.mcp_tools import build_mcp_tools
 from app.observability import build_call_context, safe_call_context, trace_webhook
@@ -50,11 +54,36 @@ def create_app(
             "Emergency call transfer is disabled; set VONAGE_APPLICATION_ID, "
             "VONAGE_PRIVATE_KEY and EMERGENCY_TRANSFER_NUMBER to enable it"
         )
+    else:
+        transfer_service.validate()
 
     app = FastAPI(title="Vonage Voice Bot", version="0.1.0")
     app.state.settings = settings
     app.state.openai_connector = openai_connector or openai_websocket_connector
     app.state.active_calls = 0
+    call_store = CallStore(settings)
+    app.state.call_store = call_store
+    if not call_store.enabled:
+        logger.warning("DATABASE_URL is not set; call persistence is disabled")
+    app.state.call_registry = CallRegistry(
+        on_completed=call_store.enqueue, pricing=settings.realtime_pricing()
+    )
+    memory = ConversationMemory(settings)
+    app.state.memory = memory
+    if not memory.enabled:
+        logger.warning("REDIS_URL is not set; conversation memory is disabled")
+    app.include_router(dashboard_router)
+
+    @app.on_event("startup")
+    async def start_call_store() -> None:
+        await call_store.start()
+
+    @app.on_event("shutdown")
+    async def close_background_services() -> None:
+        await call_store.close()
+        await memory.close()
+    if not settings.dashboard_token:
+        logger.warning("DASHBOARD_TOKEN is not set; /dashboard API is disabled")
     setup_tracing(app, settings)
 
     @app.get("/health")
@@ -75,6 +104,7 @@ def create_app(
         bind_call_id(call_uuid)
         caller = _param(params, "from", "")
         called = _param(params, "to", settings.vonage_number)
+        app.state.call_registry.handle_answer(call_uuid, caller, called)
 
         endpoint: dict[str, object] = {
             "type": "websocket",
@@ -92,7 +122,17 @@ def create_app(
                 "value": f"Bearer {settings.vonage_ws_auth_token}",
             }
 
-        ncco = [
+        ncco: list[dict[str, object]] = []
+        if settings.greeting_text:
+            ncco.append(
+                {
+                    "action": "talk",
+                    "text": settings.greeting_text,
+                    "language": settings.greeting_language,
+                    "bargeIn": False,
+                }
+            )
+        ncco.append(
             {
                 "action": "connect",
                 "eventType": "synchronous",
@@ -100,7 +140,7 @@ def create_app(
                 "from": settings.vonage_number,
                 "endpoint": [endpoint],
             }
-        ]
+        )
         await trace_webhook(
             settings,
             name="vonage.answer_webhook",
@@ -130,6 +170,7 @@ def create_app(
         if not isinstance(payload, dict):
             payload = {}
         logger.info("Vonage call event: %s", payload)
+        app.state.call_registry.handle_vonage_event(payload)
 
         if payload.get("status") in FAILURE_STATUSES:
             await trace_webhook(
@@ -169,8 +210,8 @@ def create_app(
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
-        if not settings.openai_api_key:
-            logger.error("OPENAI_API_KEY is not configured")
+        if not settings.realtime_api_key():
+            logger.error("No API key configured for LLM provider %s", settings.llm_provider)
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
             return
 
@@ -193,6 +234,8 @@ def create_app(
             app.state.openai_connector,
             call_context=call_context,
             transfer_service=transfer_service,
+            call_registry=app.state.call_registry,
+            memory=memory,
         )
         app.state.active_calls += 1
         metrics.ACTIVE_CALLS.inc()
@@ -204,6 +247,12 @@ def create_app(
                     bridge.run(websocket),
                     timeout=settings.max_call_duration_seconds,
                 )
+            # The bridge may finish with the caller still connected (agent
+            # ended the call); closing the leg makes Vonage hang up.
+            try:
+                await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
+            except Exception:
+                pass  # caller already disconnected
         except asyncio.TimeoutError:
             outcome = "timeout"
             logger.warning(

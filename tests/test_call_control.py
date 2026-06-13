@@ -55,3 +55,14 @@ async def test_transfer_to_human_sends_talk_and_connect_ncco() -> None:
     assert talk.text == TRANSFER_ANNOUNCEMENT
     assert connect.endpoint[0].number == "18578881057"
     assert connect.from_ == "17607090100"
+
+
+def test_validate_fails_for_unreadable_private_key(caplog) -> None:
+    service = CallTransferService(make_settings(vonage_private_key="/nonexistent/key.pem"))
+    assert service.enabled
+    assert service.validate() is False
+
+
+def test_validate_false_when_disabled() -> None:
+    service = CallTransferService(Settings(openai_api_key="test"))
+    assert service.validate() is False

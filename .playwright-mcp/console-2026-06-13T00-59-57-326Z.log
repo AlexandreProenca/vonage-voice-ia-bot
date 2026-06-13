@@ -1,0 +1,24 @@
+[     219ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[     219ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[    2911ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[    4635ms] TypeError: Cannot read properties of undefined (reading 'clientHeight')
+    at https://prolumini.sz.chat/webchat/v2/js/main.14.chunk.js:1:21133
+[  111787ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  111787ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  114566ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  116457ms] TypeError: Cannot read properties of undefined (reading 'clientHeight')
+    at https://prolumini.sz.chat/webchat/v2/js/main.14.chunk.js:1:21133
+[  195738ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  195738ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  198538ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  200210ms] TypeError: Cannot read properties of undefined (reading 'clientHeight')
+    at https://prolumini.sz.chat/webchat/v2/js/main.14.chunk.js:1:21133
+[  319240ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  319549ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  319722ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  319722ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  322479ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  362547ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  789408ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[  931575ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[ 1194140ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0

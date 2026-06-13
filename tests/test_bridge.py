@@ -382,3 +382,297 @@ async def test_bridge_rejects_unknown_function_call() -> None:
 
     output = openai_socket.sent[0]
     assert "unknown tool" in json.loads(output["item"]["output"])["error"]
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_mcp_tool_usage_in_registry() -> None:
+    from app.call_registry import CallRegistry
+
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "vonage-uuid-1", "from": "a", "to": "b", "status": "answered"})
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),
+        call_context={"correlation_id": "vonage-uuid-1"},
+        call_registry=registry,
+    )
+
+    await bridge._handle_conversation_item_done(  # noqa: SLF001
+        openai_socket,
+        {"item": {"id": "mcp-1", "type": "mcp_call", "name": "geocode_address", "server_label": "osrm"}},
+    )
+    await bridge._handle_conversation_item_done(  # noqa: SLF001
+        openai_socket,
+        {"item": {"id": "mcp-2", "type": "mcp_call", "name": "send_whatsapp", "error": "boom"}},
+    )
+
+    tools = {tool["name"]: tool for tool in registry.snapshot()["tools"]}
+    assert tools["geocode_address"]["count"] == 1
+    assert tools["send_whatsapp"]["failed"] == 1
+    assert registry.active["vonage-uuid-1"].tools == {"geocode_address": 1, "send_whatsapp": 1}
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_transfer_tool_usage_in_registry() -> None:
+    from app.call_registry import CallRegistry
+
+    settings = Settings(openai_api_key="test")
+    openai_socket = FakeOpenAISocket()
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "vonage-uuid-1", "from": "a", "to": "b", "status": "answered"})
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),
+        call_context={"correlation_id": "vonage-uuid-1"},
+        transfer_service=FakeTransferService(),  # type: ignore[arg-type]
+        call_registry=registry,
+    )
+
+    await bridge._maybe_handle_function_call(openai_socket, make_transfer_event())  # noqa: SLF001
+
+    record = registry.active["vonage-uuid-1"]
+    assert record.transferred
+    assert record.tools == {"transfer_to_human": 1}
+    assert registry.snapshot()["tools"][0]["name"] == "transfer_to_human"
+
+
+class FakeMemory:
+    enabled = True
+
+    def __init__(self, context: str = "") -> None:
+        self.context = context
+        self.appended: list[tuple] = []
+
+    async def append_message(self, caller, role, text, call_uuid=None) -> None:
+        self.appended.append((caller, role, text, call_uuid))
+
+    async def build_context_instructions(self, caller) -> str:
+        return self.context
+
+
+class ScriptedOpenAISocket:
+    def __init__(self, events: list[dict]) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self._events = list(events)
+
+    async def send(self, message: str) -> None:
+        self.sent.append(json.loads(message))
+
+    def __aiter__(self) -> "ScriptedOpenAISocket":
+        return self
+
+    async def __anext__(self) -> str:
+        if not self._events:
+            raise StopAsyncIteration
+        return json.dumps(self._events.pop(0))
+
+
+@pytest.mark.asyncio
+async def test_bridge_stores_transcripts_in_memory() -> None:
+    settings = Settings(openai_api_key="test")
+    memory = FakeMemory()
+    socket = ScriptedOpenAISocket(
+        [
+            {"type": "conversation.item.input_audio_transcription.completed", "transcript": "I need a tow"},
+            {"type": "response.output_audio_transcript.done", "transcript": "Sure, where are you?"},
+        ]
+    )
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "u1", "caller": "17815010100"},
+        memory=memory,  # type: ignore[arg-type]
+    )
+    vonage_socket = FakeVonageWebSocket()
+
+    await bridge._openai_to_vonage(socket, vonage_socket)  # noqa: SLF001
+    await asyncio.sleep(0)  # let fire-and-forget memory tasks run
+
+    assert ("17815010100", "user", "I need a tow", "u1") in memory.appended
+    assert ("17815010100", "assistant", "Sure, where are you?", "u1") in memory.appended
+
+
+@pytest.mark.asyncio
+async def test_bridge_injects_memory_context_into_session() -> None:
+    settings = Settings(openai_api_key="test")
+    memory = FakeMemory(context="\n\n## Conversation Memory\nuser: My name is Carlos")
+    socket = ScriptedOpenAISocket([])
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "u1", "caller": "17815010100"},
+        memory=memory,  # type: ignore[arg-type]
+    )
+    vonage_socket = FakeVonageWebSocket()
+
+    await bridge.run(vonage_socket)  # type: ignore[arg-type]
+
+    session_update = socket.sent[0]
+    assert session_update["type"] == "session.update"
+    assert "My name is Carlos" in session_update["session"]["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_token_usage_from_response_done() -> None:
+    from app.call_registry import CallRegistry
+
+    settings = Settings(openai_api_key="test")
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "vonage-uuid-1", "from": "a", "to": "b", "status": "answered"})
+    socket = ScriptedOpenAISocket(
+        [
+            {
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 120, "output_tokens": 80, "total_tokens": 200},
+                },
+            }
+        ]
+    )
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "vonage-uuid-1"},
+        call_registry=registry,
+    )
+
+    await bridge._openai_to_vonage(socket, FakeVonageWebSocket())  # noqa: SLF001
+
+    record = registry.active["vonage-uuid-1"]
+    assert (record.input_tokens, record.output_tokens, record.total_tokens) == (120, 80, 200)
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_transcription_usage_from_event() -> None:
+    from app.call_registry import CallRegistry
+
+    settings = Settings(openai_api_key="test")
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "vonage-uuid-1", "from": "a", "to": "b", "status": "answered"})
+    socket = ScriptedOpenAISocket(
+        [
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "hello",
+                "usage": {"type": "tokens", "input_tokens": 500, "output_tokens": 20},
+            }
+        ]
+    )
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "vonage-uuid-1"},
+        call_registry=registry,
+    )
+
+    await bridge._openai_to_vonage(socket, FakeVonageWebSocket())  # noqa: SLF001
+
+    record = registry.active["vonage-uuid-1"]
+    assert record.transcription_input_tokens == 500
+    assert record.transcription_output_tokens == 20
+    assert record.cost_usd == pytest.approx((500 * 3.0 + 20 * 5.0) / 1e6)
+
+
+@pytest.mark.asyncio
+async def test_bridge_captures_call_metadata_from_connected_event_and_transfers() -> None:
+    settings = Settings(openai_api_key="test")
+    service = FakeTransferService()
+    openai_socket = ScriptedOpenAISocket([make_transfer_event()])
+    vonage_socket = FakeVonageWebSocket()
+    # Vonage sends the NCCO headers in the first text frame, not HTTP headers.
+    vonage_socket._messages = asyncio.Queue()  # noqa: SLF001
+    vonage_socket._messages.put_nowait(  # noqa: SLF001
+        {
+            "type": "websocket.receive",
+            "text": json.dumps(
+                {
+                    "event": "websocket:connected",
+                    "correlation_id": "vonage-inbound-uuid",
+                    "caller": "17815010100",
+                    "called": "17607090100",
+                    "content-type": "audio/l16;rate=16000",
+                }
+            ),
+        }
+    )
+    vonage_socket._messages.put_nowait({"type": "websocket.disconnect"})  # noqa: SLF001
+
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(openai_socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": None, "caller": None, "called": None},
+        transfer_service=service,  # type: ignore[arg-type]
+    )
+
+    await bridge.run(vonage_socket)  # type: ignore[arg-type]
+
+    assert bridge.call_context["correlation_id"] == "vonage-inbound-uuid"
+    assert bridge.call_context["caller"] == "17815010100"
+    assert service.transferred == ["vonage-inbound-uuid"]
+
+
+def make_end_call_event() -> dict[str, Any]:
+    return {
+        "type": "response.output_item.done",
+        "item": {
+            "id": "item-9",
+            "type": "function_call",
+            "name": "end_call",
+            "call_id": "call-9",
+            "arguments": '{"reason": "dispatch confirmed"}',
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_bridge_ends_call_after_goodbye_audio(monkeypatch) -> None:
+    import app.bridge as bridge_module
+
+    monkeypatch.setattr(bridge_module, "END_CALL_GRACE_SECONDS", 0.01)
+    settings = Settings(openai_api_key="test")
+    socket = ScriptedOpenAISocket(
+        [
+            make_end_call_event(),
+            {"type": "response.done", "response": {"status": "completed"}},
+            # must never be processed: the bridge ends the call first
+            {"type": "input_audio_buffer.speech_started"},
+        ]
+    )
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "u1"},
+    )
+    vonage_socket = FakeVonageWebSocket()
+
+    await bridge.run(vonage_socket)  # type: ignore[arg-type]
+
+    assert bridge._call_ended  # noqa: SLF001
+    outputs = [e for e in socket.sent if e["type"] == "conversation.item.create"]
+    assert json.loads(outputs[0]["item"]["output"]) == {"status": "ending"}
+    # no reconnect: a single session.update means the bridge did not retry
+    assert sum(1 for e in socket.sent if e["type"] == "session.update") == 1
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_end_call_tool_usage() -> None:
+    from app.call_registry import CallRegistry
+
+    settings = Settings(openai_api_key="test")
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "u1", "from": "a", "to": "b", "status": "answered"})
+    socket = ScriptedOpenAISocket([])
+    bridge = VoiceBridge(
+        settings,
+        lambda _: FakeOpenAIContext(socket),  # type: ignore[arg-type]
+        call_context={"correlation_id": "u1"},
+        call_registry=registry,
+    )
+
+    await bridge._maybe_handle_function_call(socket, make_end_call_event())  # noqa: SLF001
+
+    assert bridge._end_call_requested  # noqa: SLF001
+    assert registry.active["u1"].tools == {"end_call": 1}

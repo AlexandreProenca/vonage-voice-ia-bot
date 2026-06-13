@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Bot — Monitor de Ligações</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
+    --muted: #8b949e; --accent: #2f81f7; --green: #3fb950; --red: #f85149;
+    --yellow: #d29922; --purple: #a371f7;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; padding: 24px; }
+  h1 { font-size: 20px; display: flex; align-items: center; gap: 10px; }
+  h2 { font-size: 15px; color: var(--muted); margin-bottom: 12px; font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); display: inline-block; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+  .card .value { font-size: 30px; font-weight: 700; margin-top: 4px; }
+  section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 20px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  td { padding: 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: none; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge.answered, .badge.started, .badge.ringing { background: rgba(63,185,80,.15); color: var(--green); }
+  .badge.completed { background: rgba(139,148,158,.15); color: var(--muted); }
+  .badge.transfer { background: rgba(163,113,247,.15); color: var(--purple); }
+  .badge.fail { background: rgba(248,81,73,.15); color: var(--red); }
+  .badge.tool { background: rgba(47,129,247,.15); color: var(--accent); margin: 1px 2px 1px 0; }
+  .duration { color: var(--green); font-weight: 700; }
+  .empty { color: var(--muted); padding: 18px 10px; text-align: center; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  form .row { display: grid; grid-template-columns: 220px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
+  label { color: var(--muted); font-size: 13px; }
+  input, select, textarea { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 7px 10px; width: 100%; font-size: 14px; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.45; resize: vertical; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 9px 18px; font-weight: 600; cursor: pointer; font-size: 14px; }
+  button:hover { filter: brightness(1.1); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  .kv { display: grid; grid-template-columns: 220px 1fr; gap: 6px 10px; font-size: 13px; }
+  .kv .k { color: var(--muted); }
+  #toast { position: fixed; bottom: 24px; right: 24px; background: var(--green); color: #04260f; padding: 12px 20px; border-radius: 8px; font-weight: 600; display: none; }
+  #toast.err { background: var(--red); color: #fff; }
+  #gate { position: fixed; inset: 0; background: rgba(13,17,23,.96); display: flex; align-items: center; justify-content: center; z-index: 10; }
+  #gate .box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 28px; width: 360px; }
+  #gate h1 { margin-bottom: 14px; }
+  #gate input { margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div id="gate" style="display:none">
+  <div class="box">
+    <h1>🔐 Voice Bot Dashboard</h1>
+    <input id="tokenInput" type="password" placeholder="Token de acesso" autocomplete="current-password">
+    <button onclick="saveToken()">Entrar</button>
+  </div>
+</div>
+
+<header>
+  <h1><span class="dot" id="statusDot"></span> Voice Bot — Monitor de Ligações</h1>
+  <span class="hint" id="lastUpdate"></span>
+</header>
+
+<div class="cards">
+  <div class="card"><div class="label">Ligações ativas</div><div class="value" id="statActive">–</div></div>
+  <div class="card"><div class="label">Concluídas hoje</div><div class="value" id="statToday">–</div></div>
+  <div class="card"><div class="label">Transferências hoje</div><div class="value" id="statTransfers">–</div></div>
+  <div class="card"><div class="label">Duração média</div><div class="value" id="statAvg">–</div></div>
+  <div class="card"><div class="label">Custo OpenAI hoje</div><div class="value" id="statCost">–</div></div>
+</div>
+
+<section>
+  <h2>📞 Ligações em andamento</h2>
+  <table>
+    <thead><tr><th>Origem</th><th>Destino</th><th>Status</th><th>Início</th><th>Tempo em ligação</th><th>Custo</th><th></th></tr></thead>
+    <tbody id="activeBody"><tr><td colspan="7" class="empty">Nenhuma ligação ativa</td></tr></tbody>
+  </table>
+</section>
+
+<div class="grid2">
+  <div>
+    <section>
+      <h2>🕓 Histórico recente</h2>
+      <table>
+        <thead><tr><th>Horário</th><th>Origem</th><th>Duração</th><th>Custo</th><th></th></tr></thead>
+        <tbody id="historyBody"><tr><td colspan="5" class="empty">Sem ligações registradas</td></tr></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>🛠️ Ferramentas usadas pelo agente</h2>
+      <table>
+        <thead><tr><th>Ferramenta</th><th>Execuções</th><th>Falhas</th><th>Último uso</th></tr></thead>
+        <tbody id="toolsBody"><tr><td colspan="4" class="empty">Nenhuma ferramenta usada ainda</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+
+  <section>
+    <h2>⚙️ Configurações <span class="hint">(aplicadas a novas ligações; voltam ao .env após restart)</span></h2>
+    <form id="configForm" onsubmit="saveConfig(event)">
+      <div class="row"><label>Provedor LLM</label>
+        <select name="llm_provider" onchange="renderLLMOptions()"><option value="openai">GPT Realtime (OpenAI)</option><option value="xai">Grok Voice (xAI)</option></select></div>
+      <div class="row"><label>Modelo</label><select name="realtime_model" id="modelSelect"></select></div>
+      <div class="row"><label>Voz</label><select name="realtime_voice" id="voiceSelect"></select></div>
+      <div class="row"><label>Saudação de atendimento</label><input name="greeting_text" maxlength="500"></div>
+      <div class="row"><label>Número de emergência</label><input name="emergency_transfer_number" pattern="\d{8,15}" title="E.164 sem +, ex: 18578881057"></div>
+      <div class="row"><label>Máx. ligações simultâneas</label><input name="max_concurrent_calls" type="number" min="1" max="100"></div>
+      <div class="row"><label>Duração máx. (segundos)</label><input name="max_call_duration_seconds" type="number" min="60" max="14400"></div>
+      <div class="row"><label>Reconexões OpenAI</label><input name="openai_reconnect_attempts" type="number" min="0" max="10"></div>
+      <div class="row"><label>MCP tool choice</label>
+        <select name="mcp_tool_choice"><option>auto</option><option>none</option><option>required</option></select></div>
+      <div class="row"><label>MCP auto-approve</label>
+        <select name="mcp_auto_approve"><option value="false">não</option><option value="true">sim</option></select></div>
+      <div style="margin-bottom:10px">
+        <label style="display:block;margin-bottom:6px">Prompt do agente<span class="hint" id="promptStats"></span></label>
+        <textarea name="agent_prompt" rows="14" maxlength="20000" spellcheck="false" oninput="updatePromptStats()"></textarea>
+      </div>
+      <button type="submit">Salvar configurações</button>
+    </form>
+    <div class="hint" style="margin-top:16px"><b>Somente leitura:</b></div>
+    <div class="kv" id="readonlyConfig"></div>
+  </section>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem("dash_token") || "";
+let snapshot = null;
+
+function saveToken() {
+  token = $("tokenInput").value.trim();
+  localStorage.setItem("dash_token", token);
+  $("gate").style.display = "none";
+  refresh(); loadConfig();
+}
+
+function gate() { $("gate").style.display = "flex"; $("statusDot").classList.remove("ok"); }
+
+async function api(path, options = {}) {
+  options.headers = Object.assign({ "Authorization": "Bearer " + token }, options.headers || {});
+  const res = await fetch(path, options);
+  if (res.status === 401 || res.status === 403) { gate(); throw new Error("auth"); }
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+function fmtPhone(n) {
+  if (!n) return "–";
+  return n.startsWith("ws") ? "websocket" : "+" + n;
+}
+function fmtTime(iso) {
+  return iso ? new Date(iso).toLocaleTimeString("pt-BR") : "–";
+}
+function fmtDur(s) {
+  if (s == null) return "–";
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
+  const mm = String(m).padStart(2, "0"), ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function fmtCost(rec) {
+  if (!rec.total_tokens && !rec.cost_usd) return "–";
+  const usd = rec.cost_usd || 0;
+  const tokens = rec.total_tokens >= 1000 ? (rec.total_tokens / 1000).toFixed(1) + "k" : rec.total_tokens;
+  const trans = rec.transcription_cost_usd ? ` · transcrição $${rec.transcription_cost_usd.toFixed(4)}` : "";
+  return `<span title="${tokens} tokens${trans}">$${usd.toFixed(4)}</span>`;
+}
+function liveSeconds(rec) {
+  const start = rec.answered_at || rec.started_at;
+  return start ? Math.max(0, (Date.now() - new Date(start).getTime()) / 1000) : null;
+}
+function statusBadge(rec) {
+  const map = { started: "iniciada", ringing: "chamando", answered: "em ligação", completed: "concluída" };
+  let cls = rec.status, label = map[rec.status] || rec.status;
+  if (["timeout","failed","rejected","unanswered","busy"].includes(rec.status)) cls = "fail";
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+function transferBadge(rec) {
+  return rec.transferred ? `<span class="badge transfer" title="${rec.transfer_reason || ""}">transferida</span>` : "";
+}
+function toolBadges(rec) {
+  const tools = rec.tools || {};
+  return Object.entries(tools)
+    .map(([name, count]) => `<span class="badge tool">${name}${count > 1 ? " ×" + count : ""}</span>`)
+    .join("");
+}
+
+function render() {
+  if (!snapshot) return;
+  const s = snapshot.stats;
+  $("statActive").textContent = `${s.active_count}${s.max_concurrent_calls ? " / " + s.max_concurrent_calls : ""}`;
+  $("statToday").textContent = s.completed_today;
+  $("statTransfers").textContent = s.transferred_today;
+  $("statAvg").textContent = fmtDur(s.avg_duration_seconds);
+  $("statCost").innerHTML = `$${(s.cost_today_usd || 0).toFixed(2)}<span style="font-size:13px;color:var(--muted)"> · ${((s.tokens_today || 0) / 1000).toFixed(1)}k tok</span>`;
+
+  const active = snapshot.active;
+  $("activeBody").innerHTML = active.length ? active.map(rec => `
+    <tr>
+      <td><b>${fmtPhone(rec.caller)}</b></td>
+      <td>${fmtPhone(rec.called)}</td>
+      <td>${statusBadge(rec)}</td>
+      <td>${fmtTime(rec.started_at)}</td>
+      <td class="duration">${fmtDur(liveSeconds(rec))}</td>
+      <td>${fmtCost(rec)}</td>
+      <td>${transferBadge(rec)} ${toolBadges(rec)}</td>
+    </tr>`).join("") : `<tr><td colspan="7" class="empty">Nenhuma ligação ativa</td></tr>`;
+
+  const recent = snapshot.recent.slice(0, 25);
+  $("historyBody").innerHTML = recent.length ? recent.map(rec => `
+    <tr>
+      <td>${fmtTime(rec.started_at)}</td>
+      <td>${fmtPhone(rec.caller)}</td>
+      <td>${fmtDur(rec.duration_seconds)}</td>
+      <td>${fmtCost(rec)}</td>
+      <td>${statusBadge(rec)} ${transferBadge(rec)} ${toolBadges(rec)}</td>
+    </tr>`).join("") : `<tr><td colspan="5" class="empty">Sem ligações registradas</td></tr>`;
+
+  const tools = snapshot.tools || [];
+  $("toolsBody").innerHTML = tools.length ? tools.map(tool => `
+    <tr>
+      <td><span class="badge tool">${tool.name}</span></td>
+      <td><b>${tool.count}</b></td>
+      <td>${tool.failed ? `<span class="badge fail">${tool.failed}</span>` : "0"}</td>
+      <td>${fmtTime(tool.last_used_at)}</td>
+    </tr>`).join("") : `<tr><td colspan="4" class="empty">Nenhuma ferramenta usada ainda</td></tr>`;
+}
+
+async function refresh() {
+  try {
+    snapshot = await api("/dashboard/api/calls");
+    $("statusDot").classList.add("ok");
+    $("lastUpdate").textContent = "atualizado " + new Date().toLocaleTimeString("pt-BR");
+    render();
+  } catch (e) {
+    if (e.message !== "auth") $("statusDot").classList.remove("ok");
+  }
+}
+
+let CFG = null;
+let CATALOG = { models: {}, voices: {} };
+
+async function loadConfig() {
+  try {
+    CFG = await api("/dashboard/api/config");
+    const form = $("configForm");
+    for (const [key, value] of Object.entries(CFG.editable)) {
+      if (form.elements[key] && !["realtime_model", "realtime_voice"].includes(key)) {
+        form.elements[key].value = value ?? "";
+      }
+    }
+    $("readonlyConfig").innerHTML = Object.entries(CFG.readonly)
+      .map(([k, v]) => `<span class="k">${k}</span><span>${v ?? "–"}</span>`).join("");
+    updatePromptStats();
+    try { CATALOG = await api("/dashboard/api/models"); } catch (e) { /* fallback: só o modelo atual */ }
+    renderLLMOptions();
+  } catch (e) { /* gate shown on auth error */ }
+}
+
+function renderLLMOptions() {
+  if (!CFG) return;
+  const provider = $("configForm").elements.llm_provider.value;
+  const currentModel = provider === "xai" ? CFG.editable.xai_realtime_model : CFG.editable.openai_realtime_model;
+  const currentVoice = provider === "xai" ? CFG.editable.xai_voice : CFG.editable.openai_voice;
+
+  const models = [...(CATALOG.models?.[provider] || [])];
+  if (currentModel && !models.includes(currentModel)) models.unshift(currentModel);
+  $("modelSelect").innerHTML = models
+    .map(m => `<option ${m === currentModel ? "selected" : ""}>${m}</option>`).join("");
+
+  const voices = [...(CATALOG.voices?.[provider] || [])];
+  if (currentVoice && !voices.includes(currentVoice)) voices.unshift(currentVoice);
+  $("voiceSelect").innerHTML = voices
+    .map(v => `<option ${v === currentVoice ? "selected" : ""}>${v}</option>`).join("");
+}
+
+async function saveConfig(event) {
+  event.preventDefault();
+  const form = $("configForm");
+  const provider = form.elements.llm_provider.value;
+  const body = {
+    llm_provider: provider,
+    [provider === "xai" ? "xai_realtime_model" : "openai_realtime_model"]: $("modelSelect").value || null,
+    [provider === "xai" ? "xai_voice" : "openai_voice"]: $("voiceSelect").value || null,
+    greeting_text: form.elements.greeting_text.value || null,
+    agent_prompt: form.elements.agent_prompt.value.trim() || null,
+    emergency_transfer_number: form.elements.emergency_transfer_number.value || null,
+    max_concurrent_calls: parseInt(form.elements.max_concurrent_calls.value) || null,
+    max_call_duration_seconds: parseInt(form.elements.max_call_duration_seconds.value) || null,
+    openai_reconnect_attempts: form.elements.openai_reconnect_attempts.value === "" ? null : parseInt(form.elements.openai_reconnect_attempts.value),
+    mcp_tool_choice: form.elements.mcp_tool_choice.value,
+    mcp_auto_approve: form.elements.mcp_auto_approve.value === "true",
+  };
+  try {
+    CFG = await api("/dashboard/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    $("readonlyConfig").innerHTML = Object.entries(CFG.readonly)
+      .map(([k, v]) => `<span class="k">${k}</span><span>${v ?? "–"}</span>`).join("");
+    renderLLMOptions();
+    toast("Configurações salvas ✓");
+  } catch (e) {
+    if (e.message !== "auth") toast("Erro ao salvar: " + e.message, true);
+  }
+}
+
+function updatePromptStats() {
+  const text = $("configForm").elements.agent_prompt.value;
+  $("promptStats").textContent = ` — ${text.length} chars · ~${Math.round(text.length / 4)} tokens por turno`;
+}
+
+function toast(msg, err = false) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.className = err ? "err" : "";
+  el.style.display = "block";
+  setTimeout(() => { el.style.display = "none"; }, 3500);
+}
+
+if (!token) gate(); else { refresh(); loadConfig(); }
+setInterval(refresh, 2000);
+setInterval(render, 1000); // tick live durations between polls
+</script>
+</body>
+</html>

@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+DASHBOARD_HTML = Path(__file__).parent / "static" / "dashboard.html"
+
+MODEL_LIST_URLS = {
+    "openai": "https://api.openai.com/v1/models",
+    "xai": "https://api.x.ai/v1/models",
+}
+
+# Used when the provider key is missing or its models API is unreachable.
+REALTIME_MODEL_FALLBACKS = {
+    "openai": ["gpt-realtime-2", "gpt-realtime", "gpt-realtime-mini"],
+    "xai": ["grok-voice-think-fast-1.0", "grok-voice-latest"],
+}
+
+REALTIME_VOICES = {
+    "openai": ["alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"],
+    "xai": ["ara", "eve", "leo", "rex", "sal"],
+}
+
+_MODELS_CACHE_TTL_SECONDS = 300
+_models_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+async def _remote_model_ids(provider: str, api_key: str) -> list[str]:
+    async with httpx.AsyncClient(timeout=5) as client:
+        response = await client.get(
+            MODEL_LIST_URLS[provider], headers={"Authorization": f"Bearer {api_key}"}
+        )
+        response.raise_for_status()
+        return [model.get("id", "") for model in response.json().get("data", [])]
+
+
+def _filter_realtime_models(provider: str, model_ids: list[str]) -> list[str]:
+    needle = "realtime" if provider == "openai" else "voice"
+    models = sorted(model_id for model_id in model_ids if needle in model_id)
+    return models or REALTIME_MODEL_FALLBACKS[provider]
+
+# Settings fields the dashboard may change at runtime. Values apply to new
+# calls only and revert to the environment values on restart.
+class ConfigUpdate(BaseModel):
+    llm_provider: Optional[str] = Field(None, pattern=r"^(openai|xai)$")
+    openai_realtime_model: Optional[str] = Field(None, min_length=1, max_length=100)
+    xai_realtime_model: Optional[str] = Field(None, min_length=1, max_length=100)
+    openai_voice: Optional[str] = Field(None, min_length=1, max_length=50)
+    xai_voice: Optional[str] = Field(None, min_length=1, max_length=50)
+    greeting_text: Optional[str] = Field(None, min_length=1, max_length=500)
+    agent_prompt: Optional[str] = Field(None, min_length=20, max_length=20000)
+    emergency_transfer_number: Optional[str] = Field(None, pattern=r"^\d{8,15}$")
+    max_concurrent_calls: Optional[int] = Field(None, ge=1, le=100)
+    max_call_duration_seconds: Optional[int] = Field(None, ge=60, le=14400)
+    openai_reconnect_attempts: Optional[int] = Field(None, ge=0, le=10)
+    mcp_tool_choice: Optional[str] = Field(None, pattern=r"^(auto|none|required)$")
+    mcp_auto_approve: Optional[bool] = None
+
+
+def _require_token(request: Request) -> None:
+    settings = request.app.state.settings
+    if not settings.dashboard_token:
+        raise HTTPException(status_code=403, detail="dashboard disabled: DASHBOARD_TOKEN is not set")
+
+    authorization = request.headers.get("authorization", "")
+    token = ""
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token:
+        token = request.query_params.get("token", "")
+    if token != settings.dashboard_token:
+        raise HTTPException(status_code=401, detail="invalid dashboard token")
+
+
+@router.get("/dashboard")
+async def dashboard_page() -> FileResponse:
+    return FileResponse(DASHBOARD_HTML, media_type="text/html")
+
+
+@router.get("/dashboard/api/calls")
+async def calls_snapshot(request: Request) -> JSONResponse:
+    _require_token(request)
+    snapshot = request.app.state.call_registry.snapshot()
+    snapshot["stats"]["max_concurrent_calls"] = request.app.state.settings.max_concurrent_calls
+    return JSONResponse(snapshot)
+
+
+def _config_payload(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    return {
+        "editable": {
+            "llm_provider": settings.llm_provider,
+            "openai_realtime_model": settings.openai_realtime_model,
+            "xai_realtime_model": settings.xai_realtime_model,
+            "openai_voice": settings.openai_voice,
+            "xai_voice": settings.xai_voice,
+            "greeting_text": settings.greeting_text,
+            "agent_prompt": settings.agent_prompt,
+            "emergency_transfer_number": settings.emergency_transfer_number,
+            "max_concurrent_calls": settings.max_concurrent_calls,
+            "max_call_duration_seconds": settings.max_call_duration_seconds,
+            "openai_reconnect_attempts": settings.openai_reconnect_attempts,
+            "mcp_tool_choice": settings.mcp_tool_choice,
+            "mcp_auto_approve": settings.mcp_auto_approve,
+        },
+        "readonly": {
+            "vonage_number": settings.vonage_number,
+            "public_base_url": settings.public_base_url,
+            "active_model": settings.realtime_model(),
+            "openai_key_configured": bool(settings.openai_api_key),
+            "xai_key_configured": bool(settings.xai_api_key),
+            "mcp_servers": settings.mcp_servers,
+            "emergency_transfer_enabled": settings.emergency_transfer_enabled,
+        },
+    }
+
+
+@router.get("/dashboard/api/config")
+async def get_config(request: Request) -> JSONResponse:
+    _require_token(request)
+    return JSONResponse(_config_payload(request))
+
+
+@router.get("/dashboard/api/models")
+async def list_models(request: Request) -> JSONResponse:
+    _require_token(request)
+    settings = request.app.state.settings
+    keys = {"openai": settings.openai_api_key, "xai": settings.xai_api_key}
+
+    models: dict[str, list[str]] = {}
+    for provider, api_key in keys.items():
+        if not api_key:
+            models[provider] = REALTIME_MODEL_FALLBACKS[provider]
+            continue
+        cached = _models_cache.get(provider)
+        if cached and time.monotonic() - cached[0] < _MODELS_CACHE_TTL_SECONDS:
+            models[provider] = cached[1]
+            continue
+        try:
+            models[provider] = _filter_realtime_models(provider, await _remote_model_ids(provider, api_key))
+            _models_cache[provider] = (time.monotonic(), models[provider])
+        except Exception:
+            logger.warning("Listing %s models failed; using fallback list", provider, exc_info=True)
+            models[provider] = REALTIME_MODEL_FALLBACKS[provider]
+
+    return JSONResponse({"models": models, "voices": REALTIME_VOICES})
+
+
+@router.put("/dashboard/api/config")
+async def update_config(request: Request, update: ConfigUpdate) -> JSONResponse:
+    _require_token(request)
+    settings = request.app.state.settings
+    changes = update.model_dump(exclude_none=True)
+
+    if changes.get("llm_provider") == "xai" and not settings.xai_api_key:
+        raise HTTPException(
+            status_code=422,
+            detail="XAI_API_KEY is not configured; set it in the environment before switching to Grok Voice",
+        )
+    if changes.get("llm_provider") == "openai" and not settings.openai_api_key:
+        raise HTTPException(status_code=422, detail="OPENAI_API_KEY is not configured")
+
+    for key, value in changes.items():
+        setattr(settings, key, value)
+    if "llm_provider" in changes:
+        # Switch the cost model together with the provider (tokens vs per-minute).
+        pricing = settings.realtime_pricing()
+        request.app.state.call_registry.pricing = {**pricing, "per_minute": pricing.get("per_minute")}
+    if changes:
+        logger.info("Dashboard config update: %s", changes)
+    return JSONResponse({"updated": list(changes.keys()), **_config_payload(request)})

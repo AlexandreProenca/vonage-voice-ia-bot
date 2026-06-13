@@ -1,0 +1,237 @@
+from fastapi.testclient import TestClient
+
+from app.call_registry import CallRegistry
+from app.main import create_app
+from app.settings import Settings
+
+
+def make_client(**settings_overrides) -> TestClient:
+    settings = Settings(openai_api_key="test", dashboard_token="secret", **settings_overrides)
+    app = create_app(settings=settings)
+    return TestClient(app)
+
+
+def auth() -> dict[str, str]:
+    return {"Authorization": "Bearer secret"}
+
+
+# --- registry ---
+
+def test_registry_tracks_call_lifecycle() -> None:
+    registry = CallRegistry()
+    registry.handle_vonage_event(
+        {"uuid": "u1", "from": "17815010100", "to": "17607090100", "status": "started", "conversation_uuid": "c1"}
+    )
+    registry.handle_vonage_event({"uuid": "u1", "from": "17815010100", "to": "17607090100", "status": "answered"})
+
+    assert registry.snapshot()["stats"]["active_count"] == 1
+    record = registry.active["u1"]
+    assert record.caller == "17815010100"
+    assert record.status == "answered"
+    assert record.answered_at is not None
+
+    registry.handle_vonage_event(
+        {"uuid": "u1", "status": "completed", "duration": "32", "disconnected_by": "user", "price": "0.002"}
+    )
+    snapshot = registry.snapshot()
+    assert snapshot["stats"]["active_count"] == 0
+    assert snapshot["stats"]["completed_today"] == 1
+    assert snapshot["recent"][0]["duration_seconds"] == 32
+    assert snapshot["recent"][0]["disconnected_by"] == "user"
+
+
+def test_registry_ignores_websocket_leg_and_unknown_completion() -> None:
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "ws1", "to": "ws://1.2.3.4:9999/voice", "status": "started"})
+    registry.handle_vonage_event({"uuid": "ghost", "status": "completed"})
+    assert registry.active == {}
+    assert not registry.history
+
+
+def test_registry_marks_transfer_on_active_and_history() -> None:
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "u1", "from": "a", "to": "b", "status": "answered"})
+    registry.mark_transferred("u1", "accident")
+    assert registry.active["u1"].transferred
+
+    registry.handle_vonage_event({"uuid": "u1", "status": "completed", "duration": "10"})
+    registry.mark_transferred("u1", "late update")
+    assert registry.history[0].transferred
+    assert registry.snapshot()["stats"]["transferred_today"] == 1
+
+
+# --- dashboard API ---
+
+def test_dashboard_page_is_served_without_token() -> None:
+    client = make_client()
+    response = client.get("/dashboard")
+    assert response.status_code == 200
+    assert "Monitor de Liga" in response.text
+
+
+def test_calls_endpoint_requires_token() -> None:
+    client = make_client()
+    assert client.get("/dashboard/api/calls").status_code == 401
+    assert client.get("/dashboard/api/calls", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/dashboard/api/calls", headers=auth()).status_code == 200
+
+
+def test_calls_endpoint_disabled_without_configured_token() -> None:
+    settings = Settings(openai_api_key="test", dashboard_token=None)
+    client = TestClient(create_app(settings=settings))
+    assert client.get("/dashboard/api/calls", headers=auth()).status_code == 403
+
+
+def test_calls_snapshot_includes_webhook_data() -> None:
+    client = make_client()
+    client.post(
+        "/webhooks/event",
+        json={"uuid": "u1", "from": "17815010100", "to": "17607090100", "status": "answered"},
+    )
+    snapshot = client.get("/dashboard/api/calls", headers=auth()).json()
+    assert snapshot["stats"]["active_count"] == 1
+    assert snapshot["active"][0]["caller"] == "17815010100"
+    assert snapshot["active"][0]["called"] == "17607090100"
+
+
+def test_config_get_and_update() -> None:
+    client = make_client()
+    config = client.get("/dashboard/api/config", headers=auth()).json()
+    assert config["editable"]["openai_voice"] == "marin"
+
+    response = client.put(
+        "/dashboard/api/config",
+        headers=auth(),
+        json={"openai_voice": "cedar", "max_concurrent_calls": 5},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert sorted(body["updated"]) == ["max_concurrent_calls", "openai_voice"]
+    assert body["editable"]["openai_voice"] == "cedar"
+    assert body["editable"]["max_concurrent_calls"] == 5
+
+
+def test_config_update_rejects_invalid_values() -> None:
+    client = make_client()
+    assert (
+        client.put("/dashboard/api/config", headers=auth(), json={"max_concurrent_calls": 0}).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            "/dashboard/api/config", headers=auth(), json={"emergency_transfer_number": "+1 857"}
+        ).status_code
+        == 422
+    )
+
+
+def test_registry_counts_tool_calls_globally_and_per_call() -> None:
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "u1", "from": "a", "to": "b", "status": "answered"})
+
+    registry.record_tool_call("geocode_address", call_uuid="u1", item_id="i1")
+    registry.record_tool_call("geocode_address", call_uuid="u1", item_id="i2")
+    registry.record_tool_call("geocode_address", call_uuid="u1", item_id="i2")  # duplicate event
+    registry.record_tool_call("send_whatsapp", status="failed", call_uuid="u1", item_id="i3")
+    registry.record_tool_call("", call_uuid="u1")  # ignored
+
+    snapshot = registry.snapshot()
+    tools = {tool["name"]: tool for tool in snapshot["tools"]}
+    assert tools["geocode_address"]["count"] == 2
+    assert tools["geocode_address"]["failed"] == 0
+    assert tools["send_whatsapp"]["count"] == 1
+    assert tools["send_whatsapp"]["failed"] == 1
+    assert snapshot["tools"][0]["name"] == "geocode_address"  # sorted by count
+
+    assert snapshot["active"][0]["tools"] == {"geocode_address": 2, "send_whatsapp": 1}
+
+
+def test_registry_keeps_tool_counts_after_call_completes() -> None:
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "u1", "from": "a", "to": "b", "status": "answered"})
+    registry.record_tool_call("driving_route_distance", call_uuid="u1")
+    registry.handle_vonage_event({"uuid": "u1", "status": "completed", "duration": "10"})
+
+    snapshot = registry.snapshot()
+    assert snapshot["recent"][0]["tools"] == {"driving_route_distance": 1}
+    assert snapshot["tools"][0]["count"] == 1
+
+
+def test_config_switch_provider_requires_xai_key() -> None:
+    client = make_client()  # no xai_api_key
+    response = client.put("/dashboard/api/config", headers=auth(), json={"llm_provider": "xai"})
+    assert response.status_code == 422
+    assert "XAI_API_KEY" in response.text
+
+
+def test_config_switch_provider_updates_pricing_mode() -> None:
+    client = make_client(xai_api_key="xai-test")
+    response = client.put("/dashboard/api/config", headers=auth(), json={"llm_provider": "xai"})
+    assert response.status_code == 200
+    assert response.json()["editable"]["llm_provider"] == "xai"
+    assert response.json()["readonly"]["active_model"] == "grok-voice-think-fast-1.0"
+    registry = client.app.state.call_registry
+    assert registry.pricing["per_minute"] == 0.05
+
+    response = client.put("/dashboard/api/config", headers=auth(), json={"llm_provider": "openai"})
+    assert response.status_code == 200
+    assert registry.pricing["per_minute"] is None
+
+
+def test_models_endpoint_lists_realtime_models_per_provider(monkeypatch) -> None:
+    import app.dashboard as dashboard_module
+
+    dashboard_module._models_cache.clear()
+
+    async def fake_remote(provider: str, api_key: str) -> list[str]:
+        assert api_key in ("test", "xai-test")
+        if provider == "openai":
+            return ["gpt-4o", "gpt-realtime-2", "gpt-realtime-mini", "whisper-1"]
+        return ["grok-4-fast", "grok-voice-think-fast-1.0", "grok-voice-latest"]
+
+    monkeypatch.setattr(dashboard_module, "_remote_model_ids", fake_remote)
+    client = make_client(xai_api_key="xai-test")
+
+    body = client.get("/dashboard/api/models", headers=auth()).json()
+
+    assert body["models"]["openai"] == ["gpt-realtime-2", "gpt-realtime-mini"]
+    assert body["models"]["xai"] == ["grok-voice-latest", "grok-voice-think-fast-1.0"]
+    assert "marin" in body["voices"]["openai"]
+    assert "ara" in body["voices"]["xai"]
+
+
+def test_models_endpoint_falls_back_without_key_or_on_error(monkeypatch) -> None:
+    import app.dashboard as dashboard_module
+
+    dashboard_module._models_cache.clear()
+
+    async def broken_remote(provider: str, api_key: str) -> list[str]:
+        raise ConnectionError("api down")
+
+    monkeypatch.setattr(dashboard_module, "_remote_model_ids", broken_remote)
+    client = make_client()  # openai key present (but API "down"), xai key absent
+
+    body = client.get("/dashboard/api/models", headers=auth()).json()
+
+    assert body["models"]["openai"] == dashboard_module.REALTIME_MODEL_FALLBACKS["openai"]
+    assert body["models"]["xai"] == dashboard_module.REALTIME_MODEL_FALLBACKS["xai"]
+
+
+def test_models_endpoint_requires_token() -> None:
+    client = make_client()
+    assert client.get("/dashboard/api/models").status_code == 401
+
+
+def test_config_exposes_and_updates_agent_prompt() -> None:
+    client = make_client()
+    config = client.get("/dashboard/api/config", headers=auth()).json()
+    assert "Bass Towing" in config["editable"]["agent_prompt"]
+
+    new_prompt = "You are a pizza shop attendant. Take orders politely and confirm the address."
+    response = client.put("/dashboard/api/config", headers=auth(), json={"agent_prompt": new_prompt})
+    assert response.status_code == 200
+    assert response.json()["editable"]["agent_prompt"] == new_prompt
+    assert client.app.state.settings.agent_prompt == new_prompt
+
+    # too short to be a real prompt
+    assert client.put("/dashboard/api/config", headers=auth(), json={"agent_prompt": "hi"}).status_code == 422

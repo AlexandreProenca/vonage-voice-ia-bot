@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any, Optional
+
+from app import metrics
+from app.call_registry import CallRecord
+from app.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+MAX_SAVE_ATTEMPTS = 3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS calls (
+    id BIGSERIAL PRIMARY KEY,
+    call_uuid TEXT UNIQUE NOT NULL,
+    conversation_uuid TEXT,
+    caller TEXT,
+    called TEXT,
+    status TEXT,
+    started_at TIMESTAMPTZ,
+    answered_at TIMESTAMPTZ,
+    ended_at TIMESTAMPTZ,
+    duration_seconds INTEGER,
+    disconnected_by TEXT,
+    price TEXT,
+    transferred BOOLEAN NOT NULL DEFAULT FALSE,
+    transfer_reason TEXT,
+    tools JSONB NOT NULL DEFAULT '{}'::jsonb,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    input_text_tokens INTEGER NOT NULL DEFAULT 0,
+    input_audio_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_text_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_audio_tokens INTEGER NOT NULL DEFAULT 0,
+    output_text_tokens INTEGER NOT NULL DEFAULT 0,
+    output_audio_tokens INTEGER NOT NULL DEFAULT 0,
+    transcription_input_tokens INTEGER NOT NULL DEFAULT 0,
+    transcription_output_tokens INTEGER NOT NULL DEFAULT 0,
+    transcription_seconds NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    transcription_cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS calls_started_at_idx ON calls (started_at);
+CREATE INDEX IF NOT EXISTS calls_caller_idx ON calls (caller);
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS input_text_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS input_audio_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS cached_text_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS cached_audio_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS output_text_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS output_audio_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_input_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_output_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_seconds NUMERIC(10, 2) NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0;
+"""
+
+UPSERT = """
+INSERT INTO calls (
+    call_uuid, conversation_uuid, caller, called, status,
+    started_at, answered_at, ended_at, duration_seconds,
+    disconnected_by, price, transferred, transfer_reason,
+    tools, input_tokens, output_tokens, total_tokens,
+    input_text_tokens, input_audio_tokens, cached_text_tokens,
+    cached_audio_tokens, output_text_tokens, output_audio_tokens, cost_usd,
+    transcription_input_tokens, transcription_output_tokens,
+    transcription_seconds, transcription_cost_usd
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+          $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+ON CONFLICT (call_uuid) DO UPDATE SET
+    status = EXCLUDED.status,
+    answered_at = EXCLUDED.answered_at,
+    ended_at = EXCLUDED.ended_at,
+    duration_seconds = EXCLUDED.duration_seconds,
+    disconnected_by = EXCLUDED.disconnected_by,
+    price = EXCLUDED.price,
+    transferred = EXCLUDED.transferred,
+    transfer_reason = EXCLUDED.transfer_reason,
+    tools = EXCLUDED.tools,
+    input_tokens = EXCLUDED.input_tokens,
+    output_tokens = EXCLUDED.output_tokens,
+    total_tokens = EXCLUDED.total_tokens,
+    input_text_tokens = EXCLUDED.input_text_tokens,
+    input_audio_tokens = EXCLUDED.input_audio_tokens,
+    cached_text_tokens = EXCLUDED.cached_text_tokens,
+    cached_audio_tokens = EXCLUDED.cached_audio_tokens,
+    output_text_tokens = EXCLUDED.output_text_tokens,
+    output_audio_tokens = EXCLUDED.output_audio_tokens,
+    cost_usd = EXCLUDED.cost_usd,
+    transcription_input_tokens = EXCLUDED.transcription_input_tokens,
+    transcription_output_tokens = EXCLUDED.transcription_output_tokens,
+    transcription_seconds = EXCLUDED.transcription_seconds,
+    transcription_cost_usd = EXCLUDED.transcription_cost_usd
+"""
+
+
+class CallStore:
+    """Persists finished calls to PostgreSQL off the hot path.
+
+    Records go through a bounded in-memory queue consumed by a background
+    worker, so a slow or unavailable database never blocks call handling:
+    saves are retried a few times, then dropped with a warning.
+    """
+
+    def __init__(self, settings: Settings, queue_size: int = 1000) -> None:
+        self.settings = settings
+        self._queue: asyncio.Queue[tuple[CallRecord, int]] = asyncio.Queue(maxsize=queue_size)
+        self._worker: Optional[asyncio.Task[None]] = None
+        self._pool: Optional[Any] = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.settings.database_url)
+
+    def enqueue(self, record: CallRecord) -> None:
+        if not self.enabled:
+            return
+        self._put(record, attempt=1)
+
+    def _put(self, record: CallRecord, attempt: int) -> None:
+        try:
+            self._queue.put_nowait((record, attempt))
+        except asyncio.QueueFull:
+            metrics.CALL_STORE_SAVES_TOTAL.labels(status="dropped").inc()
+            logger.warning("Call store queue full; dropping record for call %s", record.uuid)
+
+    async def start(self) -> None:
+        if self.enabled and self._worker is None:
+            self._worker = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            record, attempt = await self._queue.get()
+            try:
+                await self._save(record)
+                metrics.CALL_STORE_SAVES_TOTAL.labels(status="saved").inc()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if attempt < MAX_SAVE_ATTEMPTS:
+                    logger.warning(
+                        "Failed to persist call %s (attempt %d/%d); will retry",
+                        record.uuid,
+                        attempt,
+                        MAX_SAVE_ATTEMPTS,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(2 * attempt)
+                    self._put(record, attempt + 1)
+                else:
+                    metrics.CALL_STORE_SAVES_TOTAL.labels(status="failed").inc()
+                    logger.error("Giving up persisting call %s after %d attempts", record.uuid, attempt)
+            finally:
+                self._queue.task_done()
+
+    async def _get_pool(self) -> Any:
+        if self._pool is None:
+            import asyncpg
+
+            self._pool = await asyncpg.create_pool(
+                dsn=self.settings.database_url,
+                min_size=0,
+                max_size=2,
+                command_timeout=10,
+            )
+            async with self._pool.acquire() as connection:
+                await connection.execute(SCHEMA)
+        return self._pool
+
+    async def _save(self, record: CallRecord) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            UPSERT,
+            record.uuid,
+            record.conversation_uuid or None,
+            record.caller or None,
+            record.called or None,
+            record.status,
+            record.started_at,
+            record.answered_at,
+            record.ended_at,
+            record.duration_seconds,
+            record.disconnected_by,
+            record.price,
+            record.transferred,
+            record.transfer_reason,
+            json.dumps(record.tools),
+            record.input_tokens,
+            record.output_tokens,
+            record.total_tokens,
+            record.input_text_tokens,
+            record.input_audio_tokens,
+            record.cached_text_tokens,
+            record.cached_audio_tokens,
+            record.output_text_tokens,
+            record.output_audio_tokens,
+            record.cost_usd,
+            record.transcription_input_tokens,
+            record.transcription_output_tokens,
+            record.transcription_seconds,
+            record.transcription_cost_usd,
+        )
+
+    async def close(self) -> None:
+        if self._worker is not None:
+            try:
+                await asyncio.wait_for(self._queue.join(), timeout=10)
+            except asyncio.TimeoutError:
+                logger.warning("Call store shutdown with %d unsaved records", self._queue.qsize())
+            self._worker.cancel()
+            await asyncio.gather(self._worker, return_exceptions=True)
+            self._worker = None
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None

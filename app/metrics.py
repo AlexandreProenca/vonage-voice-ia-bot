@@ -57,3 +57,9 @@ CALL_TRANSFERS_TOTAL = Counter(
     "Emergency transfers to a human operator by outcome",
     ["status"],
 )
+
+CALL_STORE_SAVES_TOTAL = Counter(
+    "voice_call_store_saves_total",
+    "Call records persisted to PostgreSQL by outcome",
+    ["status"],
+)

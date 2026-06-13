@@ -28,6 +28,20 @@ class CallTransferService:
     def enabled(self) -> bool:
         return self.settings.emergency_transfer_enabled
 
+    def validate(self) -> bool:
+        """Forces JWT client creation so a bad/missing private key fails at
+        startup instead of during an emergency transfer."""
+        if not self.enabled:
+            return False
+        try:
+            self._client  # noqa: B018 — cached_property side effect
+            return True
+        except Exception:
+            logger.exception(
+                "Vonage transfer credentials failed to load; emergency transfers WILL fail"
+            )
+            return False
+
     @cached_property
     def _client(self) -> Vonage:
         return Vonage(

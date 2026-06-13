@@ -30,7 +30,7 @@ def test_answer_returns_vonage_websocket_ncco_with_auth() -> None:
 
     assert response.status_code == 200
     ncco = response.json()
-    connect = ncco[0]
+    connect = ncco[-1]
     endpoint = connect["endpoint"][0]
     assert connect["action"] == "connect"
     assert connect["eventUrl"] == ["https://voice.example.com/webhooks/event"]
@@ -55,7 +55,7 @@ def test_singular_answer_webhook_alias_matches_vonage_configuration() -> None:
 
     assert response.status_code == 200
     ncco = response.json()
-    connect = ncco[0]
+    connect = ncco[-1]
     endpoint = connect["endpoint"][0]
     assert connect["eventUrl"] == ["http://72.61.37.169:9999/webhooks/event"]
     assert endpoint["uri"] == "ws://72.61.37.169:9999/voice"
@@ -82,7 +82,7 @@ def test_singular_answer_webhook_accepts_post_json_from_vonage() -> None:
     )
 
     assert response.status_code == 200
-    endpoint = response.json()[0]["endpoint"][0]
+    endpoint = response.json()[-1]["endpoint"][0]
     assert endpoint["uri"] == "ws://72.61.37.169:9999/voice"
     assert endpoint["content-type"] == "audio/l16;rate=16000"
     assert endpoint["headers"]["correlation_id"] == "post-call-123"
@@ -99,7 +99,7 @@ def test_plural_answer_webhook_accepts_post_form_from_vonage() -> None:
     )
 
     assert response.status_code == 200
-    endpoint = response.json()[0]["endpoint"][0]
+    endpoint = response.json()[-1]["endpoint"][0]
     assert endpoint["headers"]["correlation_id"] == "form-call-123"
     assert endpoint["headers"]["caller"] == "5548996383097"
 
@@ -142,3 +142,33 @@ def test_metrics_endpoint_exposes_prometheus_metrics() -> None:
     assert response.status_code == 200
     assert "voice_active_calls" in response.text
     assert "voice_time_to_first_audio_seconds" in response.text
+
+
+def test_answer_ncco_plays_greeting_before_connecting() -> None:
+    settings = Settings(
+        openai_api_key="test",
+        public_base_url="https://voice.example.com",
+        greeting_text="Hi! You've reached Bass Towing Service. How can I help you?",
+    )
+    client = TestClient(create_app(settings))
+
+    ncco = client.get("/webhooks/answer?uuid=call-123&from=15551234567").json()
+
+    assert [action["action"] for action in ncco] == ["talk", "connect"]
+    talk = ncco[0]
+    assert talk["text"].startswith("Hi! You've reached Bass Towing")
+    assert talk["language"] == "en-US"
+    assert talk["bargeIn"] is False
+
+
+def test_answer_ncco_skips_greeting_when_text_is_empty() -> None:
+    settings = Settings(
+        openai_api_key="test",
+        public_base_url="https://voice.example.com",
+        greeting_text="",
+    )
+    client = TestClient(create_app(settings))
+
+    ncco = client.get("/webhooks/answer?uuid=call-123&from=15551234567").json()
+
+    assert [action["action"] for action in ncco] == ["connect"]

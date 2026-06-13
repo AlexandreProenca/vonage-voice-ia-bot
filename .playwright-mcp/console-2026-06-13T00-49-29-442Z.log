@@ -1,0 +1,11 @@
+[    1497ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[    1497ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[    4597ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[    6773ms] TypeError: Cannot read properties of undefined (reading 'clientHeight')
+    at https://prolumini.sz.chat/webchat/v2/js/main.14.chunk.js:1:21133
+[   61864ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[   61864ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[   64683ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0
+[   66365ms] TypeError: Cannot read properties of undefined (reading 'clientHeight')
+    at https://prolumini.sz.chat/webchat/v2/js/main.14.chunk.js:1:21133
+[  132013ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :0

@@ -20,13 +20,24 @@ from app.audio import (
     StreamingResampler,
 )
 from app.call_control import CallTransferService
+from app.call_registry import CallRegistry
+from app.memory import ConversationMemory
 from app.observability import BaseVoiceTrace, create_voice_trace
-from app.openai_realtime import TRANSFER_TOOL_NAME, RealtimeSocket, initialize_realtime_session
+from app.openai_realtime import (
+    END_CALL_TOOL_NAME,
+    TRANSFER_TOOL_NAME,
+    RealtimeSocket,
+    initialize_realtime_session,
+)
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 OpenAIConnector = Callable[[Settings], AbstractAsyncContextManager[RealtimeSocket]]
+
+# After the agent requests end_call, time for Vonage to play out the buffered
+# goodbye audio before the WebSocket leg is dropped.
+END_CALL_GRACE_SECONDS = 2.5
 
 # Failures of the OpenAI leg that should not drop the caller: the bridge
 # reconnects and starts a fresh Realtime session within the same call.
@@ -46,21 +57,30 @@ class VoiceBridge:
         call_context: Optional[dict[str, Any]] = None,
         trace: Optional[BaseVoiceTrace] = None,
         transfer_service: Optional[CallTransferService] = None,
+        call_registry: Optional[CallRegistry] = None,
+        memory: Optional[ConversationMemory] = None,
     ) -> None:
         self.settings = settings
         self.openai_connector = openai_connector
         self.call_context = call_context or {}
         self.transfer_service = transfer_service
+        self.call_registry = call_registry
+        self.memory = memory
+        self._memory_tasks: set[asyncio.Task[None]] = set()
         self.output_chunker = PcmFrameChunker()
         self.input_resampler = StreamingResampler(VONAGE_SAMPLE_RATE, OPENAI_SAMPLE_RATE)
         self.output_resampler = StreamingResampler(OPENAI_SAMPLE_RATE, VONAGE_SAMPLE_RATE)
         self.trace = trace or create_voice_trace(settings, call_context)
         self._assistant_audio_active = False
         self._turn_started_at: Optional[float] = None
+        self._initial_messages: list[dict[str, Any]] = []
+        self._end_call_requested = False
+        self._call_ended = False
 
     async def run(self, vonage_ws: WebSocket) -> None:
         await self.trace.start()
         try:
+            await self._capture_call_metadata(vonage_ws)
             await self._run_with_reconnect(vonage_ws)
             await self.trace.end(status="completed")
         except BaseException as exc:
@@ -86,7 +106,7 @@ class VoiceBridge:
                 await self._prepare_for_reconnect(reason=str(exc) or exc.__class__.__name__, attempts_left=attempts_left)
                 continue
 
-            if ended_by == "vonage":
+            if ended_by == "vonage" or self._call_ended:
                 return
             # OpenAI closed the socket cleanly (e.g. session duration limit)
             # while the caller is still connected.
@@ -99,15 +119,22 @@ class VoiceBridge:
 
     async def _run_openai_session(self, vonage_ws: WebSocket) -> str:
         connect_started = time.monotonic()
+        # Fetched on every (re)connect: a mid-call reconnect replays what was
+        # already said, so the fresh OpenAI session keeps the conversation.
+        extra_instructions = ""
+        if self.memory and self.memory.enabled:
+            extra_instructions = await self.memory.build_context_instructions(
+                self.call_context.get("caller")
+            )
         async with self.openai_connector(self.settings) as openai_ws:
-            await initialize_realtime_session(openai_ws, self.settings)
+            await initialize_realtime_session(openai_ws, self.settings, extra_instructions)
             metrics.OPENAI_CONNECT_SECONDS.observe(time.monotonic() - connect_started)
             await self.trace.record_span(
                 "openai.realtime.session_update",
                 run_type="llm",
                 inputs={
-                    "model": self.settings.openai_realtime_model,
-                    "voice": self.settings.openai_voice,
+                    "model": self.settings.realtime_model(),
+                    "voice": self.settings.realtime_voice(),
                     "mcp_configured": bool(self.settings.mcp_servers),
                 },
                 outputs={"sent": True},
@@ -145,23 +172,61 @@ class VoiceBridge:
             outputs={"attempts_left": attempts_left},
         )
 
+    async def _capture_call_metadata(self, vonage_ws: WebSocket) -> None:
+        """Reads Vonage's first message before opening the OpenAI session.
+
+        Vonage delivers the NCCO endpoint headers (correlation_id, caller,
+        called) in the first websocket:connected text frame — not as HTTP
+        headers. The call transfer needs the correlation_id (inbound leg uuid)
+        and the memory context needs the caller number. The consumed message
+        is buffered and replayed by _vonage_to_openai.
+        """
+        try:
+            message = await asyncio.wait_for(vonage_ws.receive(), timeout=3)
+        except asyncio.TimeoutError:
+            logger.warning("No initial Vonage message within 3s; continuing without call metadata")
+            return
+        self._initial_messages.append(message)
+        text = message.get("text")
+        if text is not None:
+            self._handle_vonage_text(text)
+
     async def _vonage_to_openai(self, vonage_ws: WebSocket, openai_ws: RealtimeSocket) -> None:
+        while self._initial_messages:
+            if not await self._handle_vonage_message(self._initial_messages.pop(0), openai_ws):
+                return
         while True:
             message = await vonage_ws.receive()
-            message_type = message.get("type")
-
-            if message_type == "websocket.disconnect":
-                logger.info("Vonage WebSocket disconnected")
+            if not await self._handle_vonage_message(message, openai_ws):
                 return
 
-            audio = message.get("bytes")
-            if audio is not None:
-                await self._send_audio_to_openai(openai_ws, audio)
-                continue
+    async def _handle_vonage_message(self, message: dict[str, Any], openai_ws: RealtimeSocket) -> bool:
+        if message.get("type") == "websocket.disconnect":
+            logger.info("Vonage WebSocket disconnected")
+            return False
 
-            text = message.get("text")
-            if text is not None:
-                self._log_vonage_control_message(text)
+        audio = message.get("bytes")
+        if audio is not None:
+            await self._send_audio_to_openai(openai_ws, audio)
+            return True
+
+        text = message.get("text")
+        if text is not None:
+            self._handle_vonage_text(text)
+        return True
+
+    def _handle_vonage_text(self, text: str) -> None:
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            logger.info("Vonage text message: %s", text)
+            return
+        logger.info("Vonage control event: %s", payload)
+        if payload.get("event") == "websocket:connected":
+            for key in ("correlation_id", "caller", "called"):
+                value = payload.get(key)
+                if value and not self.call_context.get(key):
+                    self.call_context[key] = value
 
     async def _send_audio_to_openai(self, openai_ws: RealtimeSocket, audio: bytes) -> None:
         pcm24 = self.input_resampler.process(audio)
@@ -193,12 +258,22 @@ class VoiceBridge:
                 await self._send_audio_to_vonage(vonage_ws, event)
             elif event_type == "input_audio_buffer.speech_started":
                 await self._clear_vonage_audio(vonage_ws)
+            elif event_type == "response.output_audio_transcript.done":
+                self._log_openai_lifecycle_event(event)
+                self._remember(role="assistant", text=event.get("transcript"))
+            elif event_type == "conversation.item.input_audio_transcription.completed":
+                self._remember(role="user", text=event.get("transcript"))
+                if self.call_registry:
+                    usage = event.get("usage") or {}
+                    if usage:
+                        self.call_registry.record_transcription_usage(
+                            self.call_context.get("correlation_id"), usage
+                        )
             elif event_type in {
                 "input_audio_buffer.speech_stopped",
                 "input_audio_buffer.committed",
                 "input_audio_buffer.timeout_triggered",
                 "response.created",
-                "response.output_audio_transcript.done",
             }:
                 self._log_openai_lifecycle_event(event)
             elif event_type == "conversation.item.done":
@@ -213,6 +288,20 @@ class VoiceBridge:
                 self._log_openai_lifecycle_event(event)
                 await self._flush_vonage_audio(vonage_ws)
                 self._assistant_audio_active = False
+                if event_type == "response.done":
+                    if self.call_registry:
+                        usage = (event.get("response") or {}).get("usage") or {}
+                        if usage:
+                            self.call_registry.record_usage(
+                                self.call_context.get("correlation_id"), usage
+                            )
+                    if self._end_call_requested:
+                        # Goodbye audio is fully sent; let Vonage play it out,
+                        # then end the call by closing this leg.
+                        await asyncio.sleep(END_CALL_GRACE_SECONDS)
+                        logger.info("Ending call at agent request")
+                        self._call_ended = True
+                        return
             elif event_type == "error":
                 metrics.OPENAI_ERROR_EVENTS_TOTAL.inc()
                 logger.error("OpenAI Realtime error: %s", event.get("error", event))
@@ -254,6 +343,21 @@ class VoiceBridge:
         self.trace.record_barge_in()
         await vonage_ws.send_text(json.dumps({"action": "clear"}))
 
+    def _remember(self, *, role: str, text: Optional[str]) -> None:
+        if not self.memory or not self.memory.enabled or not text:
+            return
+        # Fire and forget: a slow Redis must not stall the audio event loop.
+        task = asyncio.create_task(
+            self.memory.append_message(
+                self.call_context.get("caller"),
+                role,
+                text,
+                call_uuid=self.call_context.get("correlation_id"),
+            )
+        )
+        self._memory_tasks.add(task)
+        task.add_done_callback(self._memory_tasks.discard)
+
     async def _maybe_handle_function_call(self, openai_ws: RealtimeSocket, event: dict[str, Any]) -> None:
         item = event.get("item") or {}
         if item.get("type") != "function_call":
@@ -261,14 +365,40 @@ class VoiceBridge:
 
         name = item.get("name")
         call_id = item.get("call_id")
-        if name != TRANSFER_TOOL_NAME:
-            logger.warning("Unknown function call from model: %s", name)
-            await self._send_function_output(
-                openai_ws, call_id, {"status": "failed", "error": f"unknown tool: {name}"}, respond=True
-            )
+        if name == TRANSFER_TOOL_NAME:
+            await self._handle_transfer_request(openai_ws, call_id, item.get("arguments"))
+            return
+        if name == END_CALL_TOOL_NAME:
+            await self._handle_end_call_request(openai_ws, call_id, item.get("arguments"))
             return
 
-        await self._handle_transfer_request(openai_ws, call_id, item.get("arguments"))
+        logger.warning("Unknown function call from model: %s", name)
+        await self._send_function_output(
+            openai_ws, call_id, {"status": "failed", "error": f"unknown tool: {name}"}, respond=True
+        )
+
+    async def _handle_end_call_request(
+        self, openai_ws: RealtimeSocket, call_id: Optional[str], raw_arguments: Optional[str]
+    ) -> None:
+        reason = ""
+        if raw_arguments:
+            try:
+                reason = json.loads(raw_arguments).get("reason", "")
+            except (json.JSONDecodeError, AttributeError):
+                reason = raw_arguments
+        logger.info("Agent requested end of call (reason: %s)", reason)
+        self._end_call_requested = True
+        if self.call_registry:
+            self.call_registry.record_tool_call(
+                END_CALL_TOOL_NAME, call_uuid=self.call_context.get("correlation_id")
+            )
+        await self.trace.record_span(
+            "vonage.end_call",
+            run_type="tool",
+            inputs={"reason": reason},
+            outputs={"status": "ending"},
+        )
+        await self._send_function_output(openai_ws, call_id, {"status": "ending"}, respond=False)
 
     async def _handle_transfer_request(
         self, openai_ws: RealtimeSocket, call_id: Optional[str], raw_arguments: Optional[str]
@@ -301,6 +431,10 @@ class VoiceBridge:
         except Exception as exc:
             logger.exception("Call transfer to human operator failed")
             metrics.CALL_TRANSFERS_TOTAL.labels(status="failed").inc()
+            if self.call_registry:
+                self.call_registry.record_tool_call(
+                    TRANSFER_TOOL_NAME, status="failed", call_uuid=vonage_uuid
+                )
             await self.trace.record_span(
                 "vonage.transfer_call",
                 run_type="tool",
@@ -318,6 +452,9 @@ class VoiceBridge:
 
         logger.info("Call %s transferred to human operator (reason: %s)", vonage_uuid, reason)
         metrics.CALL_TRANSFERS_TOTAL.labels(status="completed").inc()
+        if self.call_registry:
+            self.call_registry.mark_transferred(vonage_uuid, reason)
+            self.call_registry.record_tool_call(TRANSFER_TOOL_NAME, call_uuid=vonage_uuid)
         await self.trace.record_span(
             "vonage.transfer_call",
             run_type="tool",
@@ -351,6 +488,19 @@ class VoiceBridge:
     async def _handle_conversation_item_done(self, openai_ws: RealtimeSocket, event: dict[str, Any]) -> None:
         item = event.get("item") or {}
         item_type = item.get("type")
+
+        if item_type == "mcp_call":
+            name = item.get("name") or "mcp_call"
+            status = "failed" if item.get("error") else "completed"
+            logger.info("MCP tool executed: %s on %s (%s)", name, item.get("server_label"), status)
+            if self.call_registry:
+                self.call_registry.record_tool_call(
+                    name,
+                    status=status,
+                    call_uuid=self.call_context.get("correlation_id"),
+                    item_id=item.get("id"),
+                )
+            return
 
         if item_type == "mcp_list_tools":
             tools = item.get("tools") or []
@@ -427,14 +577,6 @@ class VoiceBridge:
                     inputs={"item_id": event.get("item_id")},
                     outputs={"status": "completed"},
                 )
-
-    def _log_vonage_control_message(self, text: str) -> None:
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError:
-            logger.info("Vonage text message: %s", text)
-            return
-        logger.info("Vonage control event: %s", payload)
 
     def _log_openai_lifecycle_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
