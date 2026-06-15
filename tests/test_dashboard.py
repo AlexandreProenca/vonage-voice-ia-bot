@@ -311,3 +311,91 @@ async def test_stream_emits_event_stream_and_first_snapshot() -> None:
     data = json.loads(frame[len("data: ") :])
     assert data["stats"]["active_count"] == 1
     assert data["active"][0]["caller"] == "17815010100"
+
+
+# --- call-bill reports ---
+
+def _canned_report():
+    return {
+        "summary": {
+            "calls": 2, "seconds": 90, "tokens": 4000,
+            "ai_cost_usd": 0.04, "transcription_cost_usd": 0.001, "carrier_cost_usd": 0.003, "transfers": 1,
+        },
+        "calls": [
+            {
+                "call_uuid": "u1", "caller": "17815010100", "called": "17607090100",
+                "started_at": "2026-06-12T13:00:00+00:00", "duration_seconds": 45,
+                "disconnected_by": "user", "transferred": True, "total_tokens": 2500,
+                "ai_cost_usd": 0.03, "carrier_cost_usd": 0.002,
+            },
+        ],
+    }
+
+
+def _client_with_persistence(**overrides):
+    client = make_client(database_url="postgresql://u:p@h:5432/db", **overrides)
+
+    async def fake_report(start, end):
+        return _canned_report()
+
+    client.app.state.call_store.report = fake_report  # avoid real asyncpg
+    return client
+
+
+def test_report_requires_token() -> None:
+    client = _client_with_persistence()
+    assert client.get("/dashboard/api/report").status_code == 401
+
+
+def test_report_503_when_persistence_disabled() -> None:
+    client = make_client()  # no DATABASE_URL
+    assert client.get("/dashboard/api/report", headers=auth()).status_code == 503
+
+
+def test_report_json_returns_account_period_and_data() -> None:
+    client = _client_with_persistence(account_holder="Bass Towing", vonage_number="17607090100")
+    response = client.get("/dashboard/api/report?from=2026-06-01&to=2026-06-30", headers=auth())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account"]["holder"] == "Bass Towing"
+    assert body["account"]["line"] == "17607090100"  # falls back to vonage_number
+    assert body["period"]["label"] == "01/06/2026 a 30/06/2026"
+    assert body["summary"]["calls"] == 2
+    assert body["calls"][0]["caller"] == "17815010100"
+
+
+def test_report_json_rejects_bad_period() -> None:
+    client = _client_with_persistence()
+    assert client.get("/dashboard/api/report?from=xx&to=2026-06-30", headers=auth()).status_code == 422
+
+
+def test_report_html_is_printable_statement() -> None:
+    client = _client_with_persistence(account_holder="Bass Towing")
+    response = client.get("/dashboard/reports?token=secret")  # browser-style query token
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Conta de Chamadas" in response.text
+    assert "Bass Towing" in response.text
+
+
+def test_report_csv_downloads_as_attachment() -> None:
+    client = _client_with_persistence()
+    response = client.get("/dashboard/api/report.csv", headers=auth())
+    assert response.status_code == 200
+    assert "text/csv" in response.headers["content-type"]
+    assert "attachment" in response.headers["content-disposition"]
+    assert "data_hora" in response.text
+    assert "17815010100" in response.text
+
+
+def test_config_exposes_account_fields_and_updates_them() -> None:
+    client = make_client()
+    config = client.get("/dashboard/api/config", headers=auth()).json()
+    assert "account_holder" in config["editable"]
+
+    response = client.put(
+        "/dashboard/api/config", headers=auth(), json={"account_holder": "ACME Towing"}
+    )
+    assert response.status_code == 200
+    assert response.json()["editable"]["account_holder"] == "ACME Towing"
+    assert client.app.state.settings.account_holder == "ACME Towing"

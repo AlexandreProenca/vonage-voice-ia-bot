@@ -104,6 +104,17 @@
   </div>
 
   <section>
+    <h2>🧾 Conta de chamadas <span class="hint">(relatório estilo conta telefônica por período)</span></h2>
+    <div style="display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap">
+      <div><label style="display:block;font-size:13px;color:var(--muted)">De</label><input type="date" id="reportFrom"></div>
+      <div><label style="display:block;font-size:13px;color:var(--muted)">Até</label><input type="date" id="reportTo"></div>
+      <button type="button" onclick="openReport('html')">Abrir conta</button>
+      <button type="button" onclick="openReport('csv')" style="background:#30363d">Baixar CSV</button>
+    </div>
+    <div class="hint" style="margin-top:8px">Em branco = mês atual. A conta abre em nova aba (pronta para imprimir/salvar PDF).</div>
+  </section>
+
+  <section>
     <h2>⚙️ Configurações <span class="hint">(aplicadas a novas ligações; voltam ao .env após restart)</span></h2>
     <form id="configForm" onsubmit="saveConfig(event)">
       <div class="row"><label>Provedor LLM</label>
@@ -119,6 +130,10 @@
         <select name="mcp_tool_choice"><option>auto</option><option>none</option><option>required</option></select></div>
       <div class="row"><label>MCP auto-approve</label>
         <select name="mcp_auto_approve"><option value="false">não</option><option value="true">sim</option></select></div>
+      <div class="row"><label>Titular da linha</label><input name="account_holder" maxlength="200"></div>
+      <div class="row"><label>Documento (CNPJ/CPF)</label><input name="account_document" maxlength="50"></div>
+      <div class="row"><label>Linha (nº)</label><input name="account_line" maxlength="30" placeholder="padrão: nº Vonage"></div>
+      <div class="row"><label>Endereço</label><input name="account_address" maxlength="300"></div>
       <div style="margin-bottom:10px">
         <label style="display:block;margin-bottom:6px">Prompt do agente<span class="hint" id="promptStats"></span></label>
         <textarea name="agent_prompt" rows="14" maxlength="20000" spellcheck="false" oninput="updatePromptStats()"></textarea>
@@ -306,6 +321,10 @@ async function saveConfig(event) {
     openai_reconnect_attempts: form.elements.openai_reconnect_attempts.value === "" ? null : parseInt(form.elements.openai_reconnect_attempts.value),
     mcp_tool_choice: form.elements.mcp_tool_choice.value,
     mcp_auto_approve: form.elements.mcp_auto_approve.value === "true",
+    account_holder: form.elements.account_holder.value || null,
+    account_document: form.elements.account_document.value || null,
+    account_line: form.elements.account_line.value || null,
+    account_address: form.elements.account_address.value || null,
   };
   try {
     CFG = await api("/dashboard/api/config", {
@@ -320,6 +339,14 @@ async function saveConfig(event) {
   } catch (e) {
     if (e.message !== "auth") toast("Erro ao salvar: " + e.message, true);
   }
+}
+
+function openReport(kind) {
+  const from = $("reportFrom").value, to = $("reportTo").value;
+  const params = new URLSearchParams({ token });
+  if (from && to) { params.set("from", from); params.set("to", to); }
+  const path = kind === "csv" ? "/dashboard/api/report.csv" : "/dashboard/reports";
+  window.open(path + "?" + params.toString(), "_blank");
 }
 
 function updatePromptStats() {

@@ -9,8 +9,10 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
+
+from app import report
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +64,10 @@ class ConfigUpdate(BaseModel):
     xai_voice: Optional[str] = Field(None, min_length=1, max_length=50)
     greeting_text: Optional[str] = Field(None, min_length=1, max_length=500)
     agent_prompt: Optional[str] = Field(None, min_length=20, max_length=20000)
+    account_holder: Optional[str] = Field(None, max_length=200)
+    account_document: Optional[str] = Field(None, max_length=50)
+    account_line: Optional[str] = Field(None, max_length=30)
+    account_address: Optional[str] = Field(None, max_length=300)
     emergency_transfer_number: Optional[str] = Field(None, pattern=r"^\d{8,15}$")
     max_concurrent_calls: Optional[int] = Field(None, ge=1, le=100)
     max_call_duration_seconds: Optional[int] = Field(None, ge=60, le=14400)
@@ -145,6 +151,10 @@ def _config_payload(request: Request) -> dict[str, Any]:
             "xai_voice": settings.xai_voice,
             "greeting_text": settings.greeting_text,
             "agent_prompt": settings.agent_prompt,
+            "account_holder": settings.account_holder,
+            "account_document": settings.account_document,
+            "account_line": settings.account_line,
+            "account_address": settings.account_address,
             "emergency_transfer_number": settings.emergency_transfer_number,
             "max_concurrent_calls": settings.max_concurrent_calls,
             "max_call_duration_seconds": settings.max_call_duration_seconds,
@@ -218,3 +228,60 @@ async def update_config(request: Request, update: ConfigUpdate) -> JSONResponse:
     if changes:
         logger.info("Dashboard config update: %s", changes)
     return JSONResponse({"updated": list(changes.keys()), **_config_payload(request)})
+
+
+def _account_info(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    return {
+        "holder": settings.account_holder,
+        "document": settings.account_document,
+        "line": settings.account_line_number(),
+        "address": settings.account_address,
+    }
+
+
+async def _resolve_report(request: Request):
+    """Shared setup for the report endpoints: auth, persistence check, period."""
+    _require_token(request)
+    store = request.app.state.call_store
+    if not store.enabled:
+        raise HTTPException(status_code=503, detail="call persistence is disabled (set DATABASE_URL)")
+    try:
+        start, end = report.parse_period(
+            request.query_params.get("from"), request.query_params.get("to")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid period: {exc}") from exc
+    data = await store.report(start, end)
+    return start, end, data
+
+
+@router.get("/dashboard/api/report")
+async def report_json(request: Request) -> JSONResponse:
+    start, end, data = await _resolve_report(request)
+    return JSONResponse(
+        {
+            "account": _account_info(request),
+            "period": {"from": start.isoformat(), "to": end.isoformat(), "label": report.period_label(start, end)},
+            **data,
+        }
+    )
+
+
+@router.get("/dashboard/reports")
+async def report_html(request: Request) -> HTMLResponse:
+    start, end, data = await _resolve_report(request)
+    currency = request.app.state.settings.report_currency
+    html = report.build_statement_html(_account_info(request), data, start, end, currency)
+    return HTMLResponse(html)
+
+
+@router.get("/dashboard/api/report.csv")
+async def report_csv(request: Request) -> PlainTextResponse:
+    start, end, data = await _resolve_report(request)
+    filename = f"chamadas_{start:%Y%m%d}_{end:%Y%m%d}.csv"
+    return PlainTextResponse(
+        report.build_statement_csv(data),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

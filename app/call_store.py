@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime
 from typing import Any, Optional
 
 from app import metrics
@@ -12,6 +13,37 @@ from app.settings import Settings
 logger = logging.getLogger(__name__)
 
 MAX_SAVE_ATTEMPTS = 3
+
+# A numeric Vonage price string; guards against summing non-numeric junk.
+_PRICE_NUMERIC = r"^[0-9]+(\.[0-9]+)?$"
+
+REPORT_SUMMARY_SQL = f"""
+SELECT
+    count(*) AS calls,
+    coalesce(sum(duration_seconds), 0) AS seconds,
+    coalesce(sum(total_tokens), 0) AS tokens,
+    coalesce(sum(cost_usd), 0) AS ai_cost_usd,
+    coalesce(sum(transcription_cost_usd), 0) AS transcription_cost_usd,
+    coalesce(sum(CASE WHEN price ~ '{_PRICE_NUMERIC}' THEN price::numeric ELSE 0 END), 0) AS carrier_cost_usd,
+    coalesce(sum(CASE WHEN transferred THEN 1 ELSE 0 END), 0) AS transfers
+FROM calls
+WHERE started_at >= $1 AND started_at < $2
+"""
+
+REPORT_ROWS_SQL = """
+SELECT call_uuid, caller, called, started_at, duration_seconds,
+       disconnected_by, transferred, total_tokens, cost_usd, price
+FROM calls
+WHERE started_at >= $1 AND started_at < $2
+ORDER BY started_at
+"""
+
+
+def _price_to_float(value: Optional[str]) -> float:
+    try:
+        return float(value) if value not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -206,6 +238,38 @@ class CallStore:
             record.transcription_seconds,
             record.transcription_cost_usd,
         )
+
+    async def report(self, start: datetime, end: datetime) -> dict[str, Any]:
+        """Aggregates and itemizes persisted calls in [start, end) for a statement."""
+        pool = await self._get_pool()
+        summary = await pool.fetchrow(REPORT_SUMMARY_SQL, start, end)
+        rows = await pool.fetch(REPORT_ROWS_SQL, start, end)
+        return {
+            "summary": {
+                "calls": int(summary["calls"]),
+                "seconds": int(summary["seconds"]),
+                "tokens": int(summary["tokens"]),
+                "ai_cost_usd": round(float(summary["ai_cost_usd"]), 6),
+                "transcription_cost_usd": round(float(summary["transcription_cost_usd"]), 6),
+                "carrier_cost_usd": round(float(summary["carrier_cost_usd"]), 6),
+                "transfers": int(summary["transfers"]),
+            },
+            "calls": [
+                {
+                    "call_uuid": row["call_uuid"],
+                    "caller": row["caller"],
+                    "called": row["called"],
+                    "started_at": row["started_at"].isoformat() if row["started_at"] else None,
+                    "duration_seconds": row["duration_seconds"] or 0,
+                    "disconnected_by": row["disconnected_by"],
+                    "transferred": bool(row["transferred"]),
+                    "total_tokens": row["total_tokens"] or 0,
+                    "ai_cost_usd": round(float(row["cost_usd"]), 6) if row["cost_usd"] is not None else 0.0,
+                    "carrier_cost_usd": _price_to_float(row["price"]),
+                }
+                for row in rows
+            ],
+        }
 
     async def close(self) -> None:
         if self._worker is not None:

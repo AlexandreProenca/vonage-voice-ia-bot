@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     vonage_private_key: Optional[str] = None
     emergency_transfer_number: Optional[str] = None
     dashboard_token: Optional[str] = None
+    # "Phone bill" report identity (shown on the generated statement).
+    account_holder: str = ""
+    account_document: str = ""
+    account_line: Optional[str] = None
+    account_address: str = ""
+    report_currency: str = "US$"
     redis_url: Optional[str] = None
     database_url: Optional[str] = None
     memory_ttl_days: int = 90
@@ -114,6 +120,9 @@ class Settings(BaseSettings):
             "transcription_output": self.openai_price_transcription_output,
             "transcription_per_minute": self.openai_price_transcription_per_minute,
         }
+
+    def account_line_number(self) -> str:
+        return self.account_line or self.vonage_number
 
     @property
     def emergency_transfer_enabled(self) -> bool:
