@@ -399,3 +399,39 @@ def test_config_exposes_account_fields_and_updates_them() -> None:
     assert response.status_code == 200
     assert response.json()["editable"]["account_holder"] == "ACME Towing"
     assert client.app.state.settings.account_holder == "ACME Towing"
+
+
+def test_transcript_endpoint_returns_saved_conversation() -> None:
+    client = make_client(database_url="postgresql://u:p@h:5432/db")
+
+    async def fake_fetch(call_uuid):
+        assert call_uuid == "u1"
+        return {"call_uuid": "u1", "caller": "17815010100", "called": "17607090100",
+                "started_at": "2026-06-13T10:00:00+00:00",
+                "transcript": [{"role": "user", "text": "preciso de reboque"}]}
+
+    client.app.state.call_store.fetch_transcript = fake_fetch
+    response = client.get("/dashboard/api/calls/u1/transcript", headers=auth())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["caller"] == "17815010100"
+    assert body["transcript"][0]["text"] == "preciso de reboque"
+
+
+def test_transcript_endpoint_404_when_missing() -> None:
+    client = make_client(database_url="postgresql://u:p@h:5432/db")
+
+    async def fake_fetch(call_uuid):
+        return None
+
+    client.app.state.call_store.fetch_transcript = fake_fetch
+    assert client.get("/dashboard/api/calls/nope/transcript", headers=auth()).status_code == 404
+
+
+def test_transcript_endpoint_requires_token_and_persistence() -> None:
+    assert make_client(database_url="postgresql://u:p@h:5432/db").get(
+        "/dashboard/api/calls/u1/transcript"
+    ).status_code == 401
+    assert make_client().get(
+        "/dashboard/api/calls/u1/transcript", headers=auth()
+    ).status_code == 503

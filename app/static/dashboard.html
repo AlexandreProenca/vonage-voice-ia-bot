@@ -34,6 +34,16 @@
   .badge.tool { background: rgba(47,129,247,.15); color: var(--accent); margin: 1px 2px 1px 0; }
   .duration { color: var(--green); font-weight: 700; }
   .empty { color: var(--muted); padding: 18px 10px; text-align: center; }
+  button.link { background: none; border: 0; padding: 0 4px; cursor: pointer; font-size: 14px; }
+  #txOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; z-index: 20; }
+  #txModal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; width: min(680px, 92vw); max-height: 82vh; display: flex; flex-direction: column; }
+  #txModal header { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+  #txBody { padding: 16px 18px; overflow-y: auto; }
+  .turn { margin-bottom: 12px; }
+  .turn .who { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .turn.user .bubble { background: rgba(47,129,247,.12); }
+  .turn.assistant .bubble { background: rgba(63,185,80,.10); }
+  .turn .bubble { display: inline-block; padding: 8px 12px; border-radius: 8px; margin-top: 3px; max-width: 100%; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
   @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
   form .row { display: grid; grid-template-columns: 220px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -147,6 +157,16 @@
 
 <div id="toast"></div>
 
+<div id="txOverlay" onclick="if(event.target===this)closeTranscript()">
+  <div id="txModal">
+    <header>
+      <b id="txTitle">Conversa</b>
+      <button class="link" style="font-size:18px" onclick="closeTranscript()" aria-label="Fechar">✕</button>
+    </header>
+    <div id="txBody"></div>
+  </div>
+</div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem("dash_token") || "";
@@ -237,7 +257,8 @@ function render() {
       <td>${fmtPhone(rec.caller)}</td>
       <td>${fmtDur(rec.duration_seconds)}</td>
       <td>${fmtCost(rec)}</td>
-      <td>${statusBadge(rec)} ${transferBadge(rec)} ${toolBadges(rec)}</td>
+      <td>${statusBadge(rec)} ${transferBadge(rec)} ${toolBadges(rec)}
+        <button type="button" class="link" onclick="viewTranscript('${rec.uuid}')" title="Ver conversa">💬</button></td>
     </tr>`).join("") : `<tr><td colspan="5" class="empty">Sem ligações registradas</td></tr>`;
 
   const tools = snapshot.tools || [];
@@ -340,6 +361,30 @@ async function saveConfig(event) {
     if (e.message !== "auth") toast("Erro ao salvar: " + e.message, true);
   }
 }
+
+function escapeHtml(s) {
+  return (s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+async function viewTranscript(uuid) {
+  $("txTitle").textContent = "Conversa";
+  $("txBody").innerHTML = `<div class="empty">Carregando…</div>`;
+  $("txOverlay").style.display = "flex";
+  try {
+    const data = await api("/dashboard/api/calls/" + encodeURIComponent(uuid) + "/transcript");
+    $("txTitle").textContent = "Conversa — " + fmtPhone(data.caller) + " · " + fmtTime(data.started_at);
+    const lines = data.transcript || [];
+    $("txBody").innerHTML = lines.length ? lines.map(t => `
+      <div class="turn ${t.role}">
+        <div class="who">${t.role === "user" ? "Cliente" : "Agente"}${t.ts ? " · " + fmtTime(t.ts) : ""}</div>
+        <div class="bubble">${escapeHtml(t.text)}</div>
+      </div>`).join("") : `<div class="empty">Nenhuma fala registrada para esta ligação.</div>`;
+  } catch (e) {
+    if (e.message !== "auth") $("txBody").innerHTML = `<div class="empty">Erro ao carregar: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function closeTranscript() { $("txOverlay").style.display = "none"; }
 
 function openReport(kind) {
   const from = $("reportFrom").value, to = $("reportTo").value;

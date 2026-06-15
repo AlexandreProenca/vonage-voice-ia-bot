@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS calls (
     transcription_seconds NUMERIC(10, 2) NOT NULL DEFAULT 0,
     transcription_cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0,
     cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    transcript JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS calls_started_at_idx ON calls (started_at);
@@ -91,6 +92,7 @@ ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_input_tokens INTEGER NO
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_output_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_seconds NUMERIC(10, 2) NOT NULL DEFAULT 0;
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcript JSONB NOT NULL DEFAULT '[]'::jsonb;
 """
 
 UPSERT = """
@@ -102,9 +104,9 @@ INSERT INTO calls (
     input_text_tokens, input_audio_tokens, cached_text_tokens,
     cached_audio_tokens, output_text_tokens, output_audio_tokens, cost_usd,
     transcription_input_tokens, transcription_output_tokens,
-    transcription_seconds, transcription_cost_usd
+    transcription_seconds, transcription_cost_usd, transcript
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-          $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+          $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
 ON CONFLICT (call_uuid) DO UPDATE SET
     status = EXCLUDED.status,
     answered_at = EXCLUDED.answered_at,
@@ -128,7 +130,8 @@ ON CONFLICT (call_uuid) DO UPDATE SET
     transcription_input_tokens = EXCLUDED.transcription_input_tokens,
     transcription_output_tokens = EXCLUDED.transcription_output_tokens,
     transcription_seconds = EXCLUDED.transcription_seconds,
-    transcription_cost_usd = EXCLUDED.transcription_cost_usd
+    transcription_cost_usd = EXCLUDED.transcription_cost_usd,
+    transcript = EXCLUDED.transcript
 """
 
 
@@ -237,6 +240,7 @@ class CallStore:
             record.transcription_output_tokens,
             record.transcription_seconds,
             record.transcription_cost_usd,
+            json.dumps(record.transcript, ensure_ascii=False),
         )
 
     async def report(self, start: datetime, end: datetime) -> dict[str, Any]:
@@ -269,6 +273,29 @@ class CallStore:
                 }
                 for row in rows
             ],
+        }
+
+    async def fetch_transcript(self, call_uuid: str) -> Optional[dict[str, Any]]:
+        """Returns the stored conversation for a call, or None if not found."""
+        pool = await self._get_pool()
+        row = await pool.fetchrow(
+            "SELECT call_uuid, caller, called, started_at, transcript FROM calls WHERE call_uuid = $1",
+            call_uuid,
+        )
+        if row is None:
+            return None
+        transcript = row["transcript"]
+        if isinstance(transcript, str):  # asyncpg returns JSONB as text by default
+            try:
+                transcript = json.loads(transcript)
+            except json.JSONDecodeError:
+                transcript = []
+        return {
+            "call_uuid": row["call_uuid"],
+            "caller": row["caller"],
+            "called": row["called"],
+            "started_at": row["started_at"].isoformat() if row["started_at"] else None,
+            "transcript": transcript or [],
         }
 
     async def close(self) -> None:

@@ -66,10 +66,14 @@ class CallRecord:
     transcription_seconds: float = 0.0
     transcription_cost_usd: float = 0.0
     cost_usd: float = 0.0
+    transcript: list[dict[str, Any]] = field(default_factory=list)
     updated_at: datetime = field(default_factory=_now)
 
     def to_payload(self) -> dict[str, Any]:
         payload = asdict(self)
+        # The transcript can be large; it is persisted with the call but kept
+        # out of the dashboard/SSE snapshot to avoid bloating every push.
+        payload.pop("transcript", None)
         for key in ("started_at", "answered_at", "ended_at", "updated_at"):
             payload[key] = _iso(payload[key])
         return payload
@@ -226,6 +230,18 @@ class CallRegistry:
                 record.tools[name] = record.tools.get(name, 0) + 1
                 record.updated_at = _now()
         self.version += 1
+
+    def record_transcript(self, call_uuid: Optional[str], role: str, text: str) -> None:
+        """Appends a transcript line to the call, persisted with the record at
+        completion. Does not bump `version` — the transcript is excluded from
+        the snapshot, so this never triggers an SSE push."""
+        if not call_uuid or not text:
+            return
+        record = self._find_record(call_uuid)
+        if record is None:
+            return
+        record.transcript.append({"role": role, "text": text, "ts": _iso(_now())})
+        record.updated_at = _now()
 
     def record_usage(self, call_uuid: Optional[str], usage: dict[str, Any]) -> None:
         if not call_uuid:

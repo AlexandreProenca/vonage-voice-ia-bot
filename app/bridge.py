@@ -359,7 +359,14 @@ class VoiceBridge:
         await vonage_ws.send_text(json.dumps({"action": "clear"}))
 
     def _remember(self, *, role: str, text: Optional[str]) -> None:
-        if not self.memory or not self.memory.enabled or not text:
+        if not text:
+            return
+        # Persisted to Postgres with the call record at completion (no hot-path
+        # I/O); independent of Redis being configured.
+        if self.call_registry:
+            self.call_registry.record_transcript(self.call_context.get("correlation_id"), role, text)
+
+        if not self.memory or not self.memory.enabled:
             return
         # Fire and forget: a slow Redis must not stall the audio event loop.
         task = asyncio.create_task(

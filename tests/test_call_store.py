@@ -332,3 +332,71 @@ def test_handle_event_sweeps_opportunistically() -> None:
 
     assert "orphan" not in registry.active
     assert "fresh" in registry.active
+
+
+def test_registry_records_transcript_without_bumping_version() -> None:
+    registry = CallRegistry()
+    registry.handle_vonage_event({"uuid": "u1", "from": "a", "to": "b", "status": "answered"})
+    version_before = registry.version
+
+    registry.record_transcript("u1", "user", "I need a tow")
+    registry.record_transcript("u1", "assistant", "Where are you?")
+    registry.record_transcript("u1", "user", "")  # ignored
+    registry.record_transcript(None, "user", "x")  # ignored
+    registry.record_transcript("ghost", "user", "x")  # ignored
+
+    record = registry.active["u1"]
+    assert [(t["role"], t["text"]) for t in record.transcript] == [
+        ("user", "I need a tow"),
+        ("assistant", "Where are you?"),
+    ]
+    # transcript must not appear in the SSE snapshot, nor trigger a push
+    assert "transcript" not in registry.snapshot()["active"][0]
+    assert registry.version == version_before
+
+
+@pytest.mark.asyncio
+async def test_store_persists_transcript_with_call() -> None:
+    store, pool = make_store()
+    await store.start()
+    store.enqueue(
+        make_record(transcript=[{"role": "user", "text": "olá", "ts": "2026-06-13T10:00:00+00:00"}])
+    )
+    await asyncio.wait_for(store._queue.join(), timeout=2)  # noqa: SLF001
+
+    _, args = pool.executed[0]
+    assert json.loads(args[28]) == [{"role": "user", "text": "olá", "ts": "2026-06-13T10:00:00+00:00"}]
+    await store.close()
+
+
+class FakeTranscriptPool:
+    def __init__(self, row):
+        self._row = row
+
+    async def fetchrow(self, sql, *args):
+        return self._row
+
+
+@pytest.mark.asyncio
+async def test_store_fetch_transcript_parses_jsonb_text() -> None:
+    store, _ = make_store()
+    # asyncpg returns JSONB as a JSON string by default
+    store._pool = FakeTranscriptPool(  # noqa: SLF001
+        {
+            "call_uuid": "u1",
+            "caller": "17815010100",
+            "called": "17607090100",
+            "started_at": None,
+            "transcript": '[{"role": "user", "text": "hi"}]',
+        }
+    )
+    data = await store.fetch_transcript("u1")
+    assert data["caller"] == "17815010100"
+    assert data["transcript"] == [{"role": "user", "text": "hi"}]
+
+
+@pytest.mark.asyncio
+async def test_store_fetch_transcript_missing_returns_none() -> None:
+    store, _ = make_store()
+    store._pool = FakeTranscriptPool(None)  # noqa: SLF001
+    assert await store.fetch_transcript("nope") is None

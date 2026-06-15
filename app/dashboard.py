@@ -276,6 +276,18 @@ async def report_html(request: Request) -> HTMLResponse:
     return HTMLResponse(html)
 
 
+@router.get("/dashboard/api/calls/{call_uuid}/transcript")
+async def call_transcript(request: Request, call_uuid: str) -> JSONResponse:
+    _require_token(request)
+    store = request.app.state.call_store
+    if not store.enabled:
+        raise HTTPException(status_code=503, detail="call persistence is disabled (set DATABASE_URL)")
+    data = await store.fetch_transcript(call_uuid)
+    if data is None:
+        raise HTTPException(status_code=404, detail="call not found")
+    return JSONResponse(data)
+
+
 @router.get("/dashboard/api/report.csv")
 async def report_csv(request: Request) -> PlainTextResponse:
     start, end, data = await _resolve_report(request)
