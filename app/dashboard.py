@@ -74,6 +74,7 @@ class ConfigUpdate(BaseModel):
     openai_reconnect_attempts: Optional[int] = Field(None, ge=0, le=10)
     mcp_tool_choice: Optional[str] = Field(None, pattern=r"^(auto|none|required)$")
     mcp_auto_approve: Optional[bool] = None
+    recording_enabled: Optional[bool] = None
 
 
 def _require_token(request: Request) -> None:
@@ -161,6 +162,7 @@ def _config_payload(request: Request) -> dict[str, Any]:
             "openai_reconnect_attempts": settings.openai_reconnect_attempts,
             "mcp_tool_choice": settings.mcp_tool_choice,
             "mcp_auto_approve": settings.mcp_auto_approve,
+            "recording_enabled": settings.recording_enabled,
         },
         "readonly": {
             "vonage_number": settings.vonage_number,
@@ -286,6 +288,51 @@ async def call_transcript(request: Request, call_uuid: str) -> JSONResponse:
     if data is None:
         raise HTTPException(status_code=404, detail="call not found")
     return JSONResponse(data)
+
+
+@router.get("/dashboard/api/calls/{call_uuid}/recording")
+async def call_recording_meta(request: Request, call_uuid: str) -> JSONResponse:
+    _require_token(request)
+    store = request.app.state.call_store
+    if not store.enabled:
+        raise HTTPException(status_code=503, detail="call persistence is disabled (set DATABASE_URL)")
+    recording = await store.fetch_recording(call_uuid)
+    return JSONResponse({"available": recording is not None, "recording": recording})
+
+
+@router.get("/dashboard/api/calls/{call_uuid}/recording/audio")
+async def call_recording_audio(request: Request, call_uuid: str) -> StreamingResponse:
+    _require_token(request)
+    settings = request.app.state.settings
+    store = request.app.state.call_store
+    if not store.enabled:
+        raise HTTPException(status_code=503, detail="call persistence is disabled (set DATABASE_URL)")
+    recording = await store.fetch_recording(call_uuid)
+    if recording is None:
+        raise HTTPException(status_code=404, detail="recording not found")
+
+    from app.call_control import generate_vonage_jwt
+
+    token = generate_vonage_jwt(settings)
+    if not token:
+        raise HTTPException(status_code=503, detail="Vonage credentials not configured to fetch the recording")
+
+    media_type = "audio/wav" if settings.recording_format == "wav" else "audio/mpeg"
+
+    async def proxy() -> Any:
+        async with httpx.AsyncClient(timeout=30) as client:
+            async with client.stream(
+                "GET", recording["recording_url"], headers={"Authorization": f"Bearer {token}"}
+            ) as upstream:
+                upstream.raise_for_status()
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+
+    return StreamingResponse(
+        proxy(),
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="{call_uuid}.{settings.recording_format}"'},
+    )
 
 
 @router.get("/dashboard/api/report.csv")

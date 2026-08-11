@@ -93,7 +93,53 @@ ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_output_tokens INTEGER N
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_seconds NUMERIC(10, 2) NOT NULL DEFAULT 0;
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcription_cost_usd NUMERIC(12, 6) NOT NULL DEFAULT 0;
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcript JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS call_recordings (
+    conversation_uuid TEXT PRIMARY KEY,
+    recording_uuid TEXT,
+    recording_url TEXT,
+    size BIGINT,
+    start_time TIMESTAMPTZ,
+    end_time TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
+
+RECORDING_UPSERT = """
+INSERT INTO call_recordings (conversation_uuid, recording_uuid, recording_url, size, start_time, end_time)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (conversation_uuid) DO UPDATE SET
+    recording_uuid = EXCLUDED.recording_uuid,
+    recording_url = EXCLUDED.recording_url,
+    size = EXCLUDED.size,
+    start_time = EXCLUDED.start_time,
+    end_time = EXCLUDED.end_time
+"""
+
+FETCH_RECORDING_SQL = """
+SELECT r.recording_url, r.recording_uuid, r.size, r.start_time, r.end_time, r.conversation_uuid
+FROM call_recordings r
+JOIN calls c ON c.conversation_uuid = r.conversation_uuid
+WHERE c.call_uuid = $1
+"""
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(value: Any) -> Optional[int]:
+    try:
+        return int(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
 
 UPSERT = """
 INSERT INTO calls (
@@ -296,6 +342,45 @@ class CallStore:
             "called": row["called"],
             "started_at": row["started_at"].isoformat() if row["started_at"] else None,
             "transcript": transcript or [],
+        }
+
+    async def save_recording(self, payload: dict[str, Any]) -> None:
+        """Persists a Vonage recording event, keyed by conversation_uuid so it
+        is robust against arriving before or after the call row is written."""
+        if not self.enabled:
+            return
+        conversation_uuid = payload.get("conversation_uuid")
+        recording_url = payload.get("recording_url")
+        if not conversation_uuid or not recording_url:
+            logger.warning("Recording event missing conversation_uuid/recording_url; ignoring")
+            return
+        try:
+            pool = await self._get_pool()
+            await pool.execute(
+                RECORDING_UPSERT,
+                conversation_uuid,
+                payload.get("recording_uuid"),
+                recording_url,
+                _to_int(payload.get("size")),
+                _parse_ts(payload.get("start_time")),
+                _parse_ts(payload.get("end_time")),
+            )
+            metrics.CALL_STORE_SAVES_TOTAL.labels(status="saved").inc()
+        except Exception:
+            metrics.CALL_STORE_SAVES_TOTAL.labels(status="failed").inc()
+            logger.error("Failed to persist recording for %s", conversation_uuid, exc_info=True)
+
+    async def fetch_recording(self, call_uuid: str) -> Optional[dict[str, Any]]:
+        pool = await self._get_pool()
+        row = await pool.fetchrow(FETCH_RECORDING_SQL, call_uuid)
+        if row is None:
+            return None
+        return {
+            "recording_url": row["recording_url"],
+            "recording_uuid": row["recording_uuid"],
+            "size": row["size"],
+            "start_time": row["start_time"].isoformat() if row["start_time"] else None,
+            "end_time": row["end_time"].isoformat() if row["end_time"] else None,
         }
 
     async def close(self) -> None:

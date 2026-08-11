@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     vonage_application_id: Optional[str] = None
     vonage_private_key: Optional[str] = None
     emergency_transfer_number: Optional[str] = None
+    # Native Vonage call recording (NCCO `record` action). Off by default —
+    # recording may require caller consent depending on jurisdiction.
+    recording_enabled: bool = False
+    recording_format: str = "mp3"
+    recording_channels: int = 2
+    recording_beep: bool = False
     dashboard_token: Optional[str] = None
     # "Phone bill" report identity (shown on the generated statement).
     account_holder: str = ""

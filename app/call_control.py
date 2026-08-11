@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from functools import cached_property
+from typing import Optional
 
 from vonage import Auth, Vonage
 from vonage_voice import Connect, PhoneEndpoint, Talk
@@ -12,6 +13,16 @@ from app.settings import Settings
 logger = logging.getLogger(__name__)
 
 TRANSFER_ANNOUNCEMENT = "Please hold while I transfer you to an operator."
+
+
+def generate_vonage_jwt(settings: Settings) -> Optional[str]:
+    """Application JWT for authenticated Vonage GETs (e.g. downloading a
+    recording). Returns None if the app credentials are not configured."""
+    if not (settings.vonage_application_id and settings.vonage_private_key):
+        return None
+    from vonage_jwt import JwtClient
+
+    return JwtClient(settings.vonage_application_id, settings.vonage_private_key).generate_application_jwt()
 
 
 class CallTransferService:

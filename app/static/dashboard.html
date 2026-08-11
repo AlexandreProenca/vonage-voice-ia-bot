@@ -140,6 +140,8 @@
         <select name="mcp_tool_choice"><option>auto</option><option>none</option><option>required</option></select></div>
       <div class="row"><label>MCP auto-approve</label>
         <select name="mcp_auto_approve"><option value="false">não</option><option value="true">sim</option></select></div>
+      <div class="row"><label>Gravar chamadas (Vonage)</label>
+        <select name="recording_enabled"><option value="false">não</option><option value="true">sim</option></select></div>
       <div class="row"><label>Titular da linha</label><input name="account_holder" maxlength="200"></div>
       <div class="row"><label>Documento (CNPJ/CPF)</label><input name="account_document" maxlength="50"></div>
       <div class="row"><label>Linha (nº)</label><input name="account_line" maxlength="30" placeholder="padrão: nº Vonage"></div>
@@ -342,6 +344,7 @@ async function saveConfig(event) {
     openai_reconnect_attempts: form.elements.openai_reconnect_attempts.value === "" ? null : parseInt(form.elements.openai_reconnect_attempts.value),
     mcp_tool_choice: form.elements.mcp_tool_choice.value,
     mcp_auto_approve: form.elements.mcp_auto_approve.value === "true",
+    recording_enabled: form.elements.recording_enabled.value === "true",
     account_holder: form.elements.account_holder.value || null,
     account_document: form.elements.account_document.value || null,
     account_line: form.elements.account_line.value || null,
@@ -373,12 +376,21 @@ async function viewTranscript(uuid) {
   try {
     const data = await api("/dashboard/api/calls/" + encodeURIComponent(uuid) + "/transcript");
     $("txTitle").textContent = "Conversa — " + fmtPhone(data.caller) + " · " + fmtTime(data.started_at);
+    let audioHtml = "";
+    try {
+      const rec = await api("/dashboard/api/calls/" + encodeURIComponent(uuid) + "/recording");
+      if (rec.available) {
+        const src = "/dashboard/api/calls/" + encodeURIComponent(uuid) + "/recording/audio?token=" + encodeURIComponent(token);
+        audioHtml = `<audio controls preload="none" style="width:100%;margin-bottom:14px" src="${src}"></audio>`;
+      }
+    } catch (e) { /* recording optional */ }
     const lines = data.transcript || [];
-    $("txBody").innerHTML = lines.length ? lines.map(t => `
+    const turns = lines.length ? lines.map(t => `
       <div class="turn ${t.role}">
         <div class="who">${t.role === "user" ? "Cliente" : "Agente"}${t.ts ? " · " + fmtTime(t.ts) : ""}</div>
         <div class="bubble">${escapeHtml(t.text)}</div>
       </div>`).join("") : `<div class="empty">Nenhuma fala registrada para esta ligação.</div>`;
+    $("txBody").innerHTML = audioHtml + turns;
   } catch (e) {
     if (e.message !== "auth") $("txBody").innerHTML = `<div class="empty">Erro ao carregar: ${escapeHtml(e.message)}</div>`;
   }

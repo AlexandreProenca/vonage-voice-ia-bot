@@ -9,3 +9,5 @@ htmlcov/
 # Dev/test artifacts (screenshots, Playwright MCP logs)
 /*.png
 .playwright-mcp/
+.claude/
+.agents/

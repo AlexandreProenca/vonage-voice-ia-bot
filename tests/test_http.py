@@ -172,3 +172,45 @@ def test_answer_ncco_skips_greeting_when_text_is_empty() -> None:
     ncco = client.get("/webhooks/answer?uuid=call-123&from=15551234567").json()
 
     assert [action["action"] for action in ncco] == ["connect"]
+
+
+def test_answer_ncco_includes_record_action_when_recording_enabled() -> None:
+    settings = Settings(
+        openai_api_key="test",
+        public_base_url="https://voice.example.com",
+        recording_enabled=True,
+    )
+    client = TestClient(create_app(settings))
+
+    ncco = client.get("/webhooks/answer?uuid=call-1&from=15551234567").json()
+
+    assert ncco[0]["action"] == "record"  # first, so the whole call is captured
+    assert ncco[0]["eventUrl"] == ["https://voice.example.com/webhooks/recording"]
+    assert ncco[0]["split"] == "conversation"
+    assert [a["action"] for a in ncco] == ["record", "talk", "connect"]
+
+
+def test_answer_ncco_omits_record_action_by_default() -> None:
+    settings = Settings(openai_api_key="test", public_base_url="https://voice.example.com")
+    client = TestClient(create_app(settings))
+    ncco = client.get("/webhooks/answer?uuid=call-1&from=15551234567").json()
+    assert all(a["action"] != "record" for a in ncco)
+
+
+def test_recording_webhook_persists_event(monkeypatch) -> None:
+    settings = Settings(openai_api_key="test", database_url="postgresql://u:p@h/db")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    saved = {}
+
+    async def fake_save(payload):
+        saved.update(payload)
+
+    app.state.call_store.save_recording = fake_save
+    response = client.post(
+        "/webhooks/recording",
+        json={"conversation_uuid": "CON-1", "recording_url": "https://x/rec"},
+    )
+    assert response.status_code == 200
+    assert saved["conversation_uuid"] == "CON-1"

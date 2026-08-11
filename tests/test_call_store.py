@@ -400,3 +400,81 @@ async def test_store_fetch_transcript_missing_returns_none() -> None:
     store, _ = make_store()
     store._pool = FakeTranscriptPool(None)  # noqa: SLF001
     assert await store.fetch_transcript("nope") is None
+
+
+class FakeRecordingPool:
+    def __init__(self, row=None):
+        self.executed = []
+        self._row = row
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+
+    async def fetchrow(self, sql, *args):
+        return self._row
+
+
+@pytest.mark.asyncio
+async def test_store_save_recording_upserts_by_conversation() -> None:
+    store, _ = make_store()
+    pool = FakeRecordingPool()
+    store._pool = pool  # noqa: SLF001
+    await store.save_recording(
+        {
+            "conversation_uuid": "CON-1",
+            "recording_uuid": "rec-1",
+            "recording_url": "https://api.nexmo.com/v1/files/rec-1",
+            "size": "20480",
+            "start_time": "2026-06-13T10:00:00Z",
+            "end_time": "2026-06-13T10:03:00Z",
+        }
+    )
+    assert len(pool.executed) == 1
+    _, args = pool.executed[0]
+    assert args[0] == "CON-1"
+    assert args[2].endswith("rec-1")
+    assert args[3] == 20480  # size parsed to int
+    assert args[4] is not None and args[4].year == 2026  # start_time parsed (Z handled)
+
+
+@pytest.mark.asyncio
+async def test_store_save_recording_ignores_incomplete_payload() -> None:
+    store, _ = make_store()
+    pool = FakeRecordingPool()
+    store._pool = pool  # noqa: SLF001
+    await store.save_recording({"conversation_uuid": "CON-1"})  # no url
+    await store.save_recording({"recording_url": "x"})  # no conversation
+    assert pool.executed == []
+
+
+@pytest.mark.asyncio
+async def test_store_save_recording_noop_when_disabled() -> None:
+    store = CallStore(Settings(openai_api_key="test"))  # no DATABASE_URL
+    await store.save_recording({"conversation_uuid": "CON-1", "recording_url": "x"})
+    # nothing to assert beyond not raising / not creating a pool
+    assert store._pool is None  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_store_fetch_recording_returns_metadata() -> None:
+    store, _ = make_store()
+    store._pool = FakeRecordingPool(  # noqa: SLF001
+        row={
+            "recording_url": "https://api.nexmo.com/v1/files/rec-1",
+            "recording_uuid": "rec-1",
+            "size": 20480,
+            "start_time": None,
+            "end_time": None,
+            "conversation_uuid": "CON-1",
+        }
+    )
+    data = await store.fetch_recording("call-1")
+    assert data["recording_uuid"] == "rec-1"
+    assert data["size"] == 20480
+
+
+@pytest.mark.asyncio
+async def test_store_fetch_recording_missing_returns_none() -> None:
+    store, _ = make_store()
+    store._pool = FakeRecordingPool(row=None)  # noqa: SLF001
+    assert await store.fetch_recording("nope") is None

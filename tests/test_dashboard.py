@@ -435,3 +435,53 @@ def test_transcript_endpoint_requires_token_and_persistence() -> None:
     assert make_client().get(
         "/dashboard/api/calls/u1/transcript", headers=auth()
     ).status_code == 503
+
+
+def test_recording_meta_endpoint_reports_availability() -> None:
+    client = make_client(database_url="postgresql://u:p@h:5432/db")
+
+    async def fake_fetch(call_uuid):
+        return {"recording_url": "https://api.nexmo.com/v1/files/r", "recording_uuid": "r",
+                "size": 1024, "start_time": None, "end_time": None}
+
+    client.app.state.call_store.fetch_recording = fake_fetch
+    body = client.get("/dashboard/api/calls/u1/recording", headers=auth()).json()
+    assert body["available"] is True
+    assert body["recording"]["recording_uuid"] == "r"
+
+
+def test_recording_meta_endpoint_when_absent() -> None:
+    client = make_client(database_url="postgresql://u:p@h:5432/db")
+
+    async def fake_fetch(call_uuid):
+        return None
+
+    client.app.state.call_store.fetch_recording = fake_fetch
+    body = client.get("/dashboard/api/calls/u1/recording", headers=auth()).json()
+    assert body["available"] is False
+
+
+def test_recording_audio_503_without_vonage_credentials() -> None:
+    client = make_client(database_url="postgresql://u:p@h:5432/db")  # no VONAGE creds
+
+    async def fake_fetch(call_uuid):
+        return {"recording_url": "https://api.nexmo.com/v1/files/r", "recording_uuid": "r",
+                "size": 1, "start_time": None, "end_time": None}
+
+    client.app.state.call_store.fetch_recording = fake_fetch
+    assert client.get("/dashboard/api/calls/u1/recording/audio", headers=auth()).status_code == 503
+
+
+def test_recording_endpoints_require_token() -> None:
+    client = make_client(database_url="postgresql://u:p@h:5432/db")
+    assert client.get("/dashboard/api/calls/u1/recording").status_code == 401
+    assert client.get("/dashboard/api/calls/u1/recording/audio").status_code == 401
+
+
+def test_config_exposes_recording_toggle() -> None:
+    client = make_client()
+    config = client.get("/dashboard/api/config", headers=auth()).json()
+    assert config["editable"]["recording_enabled"] is False
+    response = client.put("/dashboard/api/config", headers=auth(), json={"recording_enabled": True})
+    assert response.status_code == 200
+    assert client.app.state.settings.recording_enabled is True

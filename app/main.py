@@ -123,6 +123,20 @@ def create_app(
             }
 
         ncco: list[dict[str, object]] = []
+        if settings.recording_enabled:
+            # First action so the whole call (greeting included) is recorded;
+            # it runs asynchronously while the NCCO proceeds to connect.
+            ncco.append(
+                {
+                    "action": "record",
+                    "eventUrl": [settings.public_http_url("/webhooks/recording")],
+                    "eventMethod": "POST",
+                    "split": "conversation",
+                    "channels": settings.recording_channels,
+                    "format": settings.recording_format,
+                    "beepStart": settings.recording_beep,
+                }
+            )
         if settings.greeting_text:
             ncco.append(
                 {
@@ -200,6 +214,23 @@ def create_app(
             outputs={"ok": True},
             metadata={"route": str(request.url.path)},
         )
+        return JSONResponse({"ok": True})
+
+    @app.post("/webhooks/recording")
+    @app.post("/webhook/recording")
+    async def recording(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        logger.info(
+            "Vonage recording event: conversation=%s url_present=%s",
+            payload.get("conversation_uuid"),
+            bool(payload.get("recording_url")),
+        )
+        await app.state.call_store.save_recording(payload)
         return JSONResponse({"ok": True})
 
     @app.websocket("/voice")
