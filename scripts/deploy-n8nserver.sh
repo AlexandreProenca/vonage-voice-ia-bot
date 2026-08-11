@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REMOTE_HOST="${REMOTE_HOST:-root@n8n.ee.dev.br}"
+REMOTE_HOST="${REMOTE_HOST:-root@deploy.example.com}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/vonage-voice-bot}"
 REMOTE_RUNTIME_DIR="${REMOTE_RUNTIME_DIR:-/docker/n8n}"
 REMOTE_RUNTIME_SERVICE="${REMOTE_RUNTIME_SERVICE:-vonage-voice-bot}"

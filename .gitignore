@@ -1,10 +1,20 @@
 .env
+.env*.local
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Private Keys & Credentials
+*.key
+*.pem
+
+# IDE & System files
+.DS_Store
+.vscode/
+.idea/
 
 # Dev/test artifacts (screenshots, Playwright MCP logs)
 /*.png

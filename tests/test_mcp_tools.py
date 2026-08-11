@@ -57,16 +57,16 @@ def test_build_mcp_tools_accepts_url_string_shorthand() -> None:
 def test_build_mcp_tools_url_shorthand_uses_path_to_avoid_duplicate_labels() -> None:
     raw_config = json.dumps(
         [
-            "https://n8n.ee.dev.br/mcp/osrm/mcp",
-            "https://n8n.ee.dev.br/mcp/evolution/mcp",
+            "https://mcp.example.com/mcp/osrm/mcp",
+            "https://mcp.example.com/mcp/evolution/mcp",
         ]
     )
 
     tools = build_mcp_tools(raw_config)
 
     assert [tool["server_label"] for tool in tools] == [
-        "mcp_n8n_ee_dev_br_mcp_osrm_mcp",
-        "mcp_n8n_ee_dev_br_mcp_evolution_mcp",
+        "mcp_mcp_example_com_mcp_osrm_mcp",
+        "mcp_mcp_example_com_mcp_evolution_mcp",
     ]
 
 
